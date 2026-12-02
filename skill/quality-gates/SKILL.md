@@ -168,8 +168,22 @@ one. Gate 3's complexity budget (strict max 10 per function/method, tests
 excluded, no grandfathering) is automated wherever Gate 3 applies and belongs
 in the runner alongside the linters. For example, Python targets run
 `ruff check --select C901` scoped to source (plus strict
-`xenon --max-absolute B` where the project adopts the companion). Manual gates are enforced by the done-done block referencing the checklist,
-not by a command.
+`xenon --max-absolute B` where the project adopts the companion). The catalog's
+deterministic sub-checks — Gate 3's ignored-result lint, lint-rule fixtures, and
+declared purity; Gate 5's documented-name sync, removed-name sweep, path and
+link check, mirror and checklist sync, and the decision-record runner part
+(the record, its index entry, and the call-site reference exist and their
+links resolve); Gate 7's countable-fact claim reproducibility (file counts,
+generated artifact names, command exit results match the runner's actual
+output) and release and packaging smoke; Gate 8's secret-in-docs lint and
+workspace secret scan — are likewise mechanical and belong in the runner
+wherever they apply, even though the judgement cores of gates 4, 5, 9, 10,
+and 11 stay manual: whether this change actually deviates from or implements
+a recorded decision, and whether a prose claim's substance is true, are
+reviewer judgement, not runner checks. The review gate requires the runner to
+have been executed on the diff, with the recorded evidence naming the diff
+(commit hash or diff hash). Manual gates are enforced by the done-done block
+referencing the checklist, not by a command.
 
 - If the project already has one (`make check`, `./scripts/check.sh`, an
   `npm run check`), reuse it and note any applicable gate it is missing.

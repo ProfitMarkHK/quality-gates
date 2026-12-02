@@ -16,6 +16,9 @@ The full, project-specific checklist lives in
 and the gates that are no-ops or gaps for this project. Keep it current.
 Out-of-sync documentation is a bug.
 
+Before requesting review, run `{{RUNNER_COMMAND}}` on the diff and record its
+result with the commit or diff hash it covers.
+
 Rules when a gate fails:
 
 - Fix the code, not the gate. Do not weaken a test, silence a linter, or skip a
