@@ -6,6 +6,51 @@ tagged release. See `docs/deployment-readiness.md`.
 
 ## Unreleased
 
+### Deterministic sub-gates from the review-blocker baseline
+
+A baseline of 104 blocker/substantive findings from 28 review rounds
+across three projects found about 19% of them catchable by cheap
+deterministic local checks before any review round starts. Those checks
+are now encoded in the gate catalog as mechanical sub-parts of gates that
+already exist — no new gate numbers, no renumbering: Gate 3 gains an
+ignored-result lint, lint-rule fixtures, and declared purity (Gates 3c-3e,
+beside the complexity budget 3b); Gate 5 gains documented-name sync, a
+removed-name sweep, a path and link check with exact case matching, mirror
+and checklist sync, and a decision-record cross-check; Gate 7 gains build
+and claim reproducibility plus a release and packaging smoke; Gate 8 gains
+a secret-in-docs lint and a workspace secret scan; Gate 9 gains two process
+rules, gate-before-review and evidence-bound-to-diff, as part of what
+"reviewed" requires. Every new check is diff-scoped: a violation the
+change itself introduces fails the gate; pre-existing violations outside
+the diff are gaps to schedule.
+
+Per the docs-sync rule, `quality-gates.md` mirrors every addition in
+criteria 3, 5, 7, 8, and 9 in shorter prose;
+`skill/quality-gates/assets/checklist-template.md` rows 3, 5, 7, 8, and 9
+carry one short criterion per new check; and `SKILL.md` Phase 3 now names
+the deterministic sub-checks as runner-scope (they extend the runner
+list, with the judgement cores of gates 4, 5, 9, 10, and 11 still manual)
+and requires the review gate to be preceded by a runner run on the diff,
+with the recorded evidence naming the diff.
+
+Gates run after the change: `python3 scripts/validate_skill.py` — OK (exit
+0); `npx --yes skills-ref validate skill/quality-gates` — valid skill
+(exit 0); `python3 -m unittest discover -s tests` — 116 tests, OK, 1
+skipped (the opt-in live smoke test), exit 0. Deliberately deferred: Gate
+4's mechanical sub-gates (4a changed-line coverage, 4c mutation survivors,
+4d fails-before-passes-after) await calibration of diff-scoped mutation
+testing, the 4b letter was reserved for PR #1's judgement gate, which has
+merged, and the Phase-2 test-quality gates are deferred by design pending
+the same calibration. Overlap notes with PR #1: SKILL.md's manual-gates
+sentence and the checklist template's Gate 4/5 row region — where PR #1
+rewrote the adjacent sentence and inserted row 4b above row 5 — were
+reconciled when main (PR #1) was folded into this branch; the resolution
+keeps both, and the catalog's 3e parenthetical "(open PR #1)" was
+dropped then. The behavioural eval
+re-test this repo's own done-done requires for changes to `SKILL.md`,
+`references/`, and `assets/` remains a stated manual gate, not marked done
+by this change.
+
 ### Remote structural CI
 
 A GitHub Actions workflow (`.github/workflows/validate.yml`) now runs the
