@@ -39,14 +39,14 @@ Gates run after the change: `python3 scripts/validate_skill.py` — OK (exit
 skipped (the opt-in live smoke test), exit 0. Deliberately deferred: Gate
 4's mechanical sub-gates (4a changed-line coverage, 4c mutation survivors,
 4d fails-before-passes-after) await calibration of diff-scoped mutation
-testing, the 4b letter stays reserved for open PR #1's judgement-based
-gate, and the Phase-2 test-quality gates are deferred by design pending
-the same calibration. Overlap notes with open PR #1: after it merges,
-SKILL.md's manual-gates sentence and the checklist template's Gate 4/5
-row region need reconciling — PR #1 rewrites the adjacent sentence and
-inserts row 4b above row 5, so a textual conflict there is expected and
-the resolution keeps both — and the catalog's 3e parenthetical "(open PR
-#1)" can be dropped once Gate 13 exists on main. The behavioural eval
+testing, the 4b letter was reserved for PR #1's judgement gate, which has
+merged, and the Phase-2 test-quality gates are deferred by design pending
+the same calibration. Overlap notes with PR #1: SKILL.md's manual-gates
+sentence and the checklist template's Gate 4/5 row region — where PR #1
+rewrote the adjacent sentence and inserted row 4b above row 5 — were
+reconciled when main (PR #1) was folded into this branch; the resolution
+keeps both, and the catalog's 3e parenthetical "(open PR #1)" was
+dropped then. The behavioural eval
 re-test this repo's own done-done requires for changes to `SKILL.md`,
 `references/`, and `assets/` remains a stated manual gate, not marked done
 by this change.
@@ -82,6 +82,84 @@ blocked. Applied with the repo-creator account, which already holds
 repo-admin rights; no separate org-admin credential was needed. From this
 point every change to `main` lands through a green-checked PR, including
 this one.
+
+### Good-tests reference, Gate 4b state-transition coverage, and Gate 13 core/shell boundary
+
+Gate 4 gains a concrete test-quality bar in a new reference,
+`references/good-tests.md`: the assertion-independence question ("if a
+realistic bug were introduced, would this test fail?"), three failure smells
+(circular assertion, vacuous pass, masking fixture), and a warning that call
+counts prove less than they appear to. Gate 4b requires the changed code's
+implicit state machines to be enumerated and every implemented transition —
+especially failure and edge transitions — entered by a test or stated
+unreachable; the audit method is in the same reference. Gate 13 checks the
+functional core / imperative shell boundary: dependency direction,
+nondeterminism behind an injected seam, and one decode path at the boundary.
+Both new gates are judgement gates (checklist-enforced, not runner commands)
+with the standard applies/no-op/gap states; Gate 13 is a no-op for projects
+with no recognizable domain core.
+
+Motivation, recorded from live use against a TypeScript market-data service
+on 2026-11-23: a suite that had passed conventional review still contained a
+circular pricing assertion, a vacuously-true live test, and a fixture that
+masked a real pricing bug (a degenerate input returned zero in every case); a
+state-machine pass then found six implemented but untested failure/edge
+transitions, all closed with tests that each fail under a named plausible
+bug; a core/shell review found domain modules importing the transport module,
+wall-clock reads inside domain logic, and raw wire records bypassing the
+decoders. All three additions generalize those findings. No fixture, tool, or
+project appears in the skill text (example-leakage rule): the
+new prose names only patterns (a cache, a cursor, a guard, an injected clock)
+and says they are illustrations; the motivating findings appear only as
+generalized, anonymous stories.
+
+Mirrored per the docs-sync rule: `quality-gates.md` criterion 4 expanded and
+criteria 4b and 13 added; the checklist template's gate table gained rows 4b
+and 13; `SKILL.md` Phase 2 now points at the good-tests reference and Phase 3
+lists the judgement gates as 4, 4b, 5, 9, 10, 11, and 13; `CONTEXT.md`'s
+runner entry updated; deployment-readiness item 8 corrected to 18 packaged
+files (the previous "exactly 14" had already drifted out of date before this
+change; ADR-0004, ADR-0005, and the quarantine reader had been added without
+updating it).
+
+Structural gates: `scripts/validate_skill.py` passes, `npx --yes skills-ref
+validate skill/quality-gates` passes, detector unit tests 116 pass (1 live
+smoke skip). Behavioural gate: evals 0-4 re-run with and without the change
+in ten blind agent sessions against fresh fixture copies. Result:
+**30/30 assertions with the change, 30/30 without (60/60), no regression.**
+The new gates landed as designed: Gate 4b appears in every with-change
+checklist as a grounded no-op (each fixture is stateless code) and Gate 13
+applies with grounded reasons where a domain core exists (py-service,
+web-dashboard, jsonparser) while recording a designed no-op for
+backup-scripts ("no recognizable domain core"); idempotency (eval-4) holds
+with one marker pair and one checklist after a double run; coordinator
+spot-checks of the produced files confirmed the agent reports and found zero
+leakage from the new reference text. Packaging re-verified once:
+`package_skill.py` writes exactly 18 files including
+`references/good-tests.md`. Evals 5-7 (LLM assessment) are untouched by this
+change and retain their iteration 3/4 live-gateway results.
+
+Revised after independent review (Claude Opus, high effort): a violation the
+change itself introduces now **fails** Gates 4b and 13, while pre-existing
+violations in untouched code remain recorded gaps (previously both were
+worded as gaps, so a change could ship its own untested transition); the
+`quality-gates.md` mirrors now define the same gates as the catalog exactly
+(the mirror had dropped 4b's new-or-changed-code scoping, the
+stated-unreachable clause, and Gate 13's trigger); the checklist template's
+4b/13 rows now carry their criteria instead of a bare "manual review";
+`good-tests.md` scopes its bar to unit tests and states how full-task tests
+are judged differently; SKILL.md's Phase 2 insertion no longer splits the
+gate-11 paragraph and no longer points Gate 13 readers at the good-tests
+reference; README lists the new reference. The reviewer's findings that
+remain only partially addressed are accepted with reasons: the property-based
+case is added to the unit-test bar (finding 6), Gate 13's applies decision
+keeps its judgement explicitly and now defaults to applies-when-unclear for
+code being changed (finding 7), and the leakage claim now says the
+motivating findings appear as generalized, anonymous stories (finding 9).
+The larger remaining finding — no fixture exercises 4b or 13, so the suite
+cannot detect regressions in this change itself — is recorded as roadmap
+work (a stateful fixture with expectations for 4b and 13) rather than
+silently accepted.
 
 ### Documentation prose cleanup
 
