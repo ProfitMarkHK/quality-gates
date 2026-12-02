@@ -29,16 +29,18 @@ project adopts the strict companion).
 |---|------|-------|----------------|
 | 1 | All tests pass | {{STATE}} | {{DETAIL}} |
 | 2 | End-to-end / acceptance tests pass | {{STATE}} | {{DETAIL}} |
-| 3 | Linters / formatters / static analysis pass (incl. complexity ≤ 10, tests excluded) | {{STATE}} | {{DETAIL}} |
+| 3 | Linters / formatters / static analysis pass (incl. complexity ≤ 10, tests excluded; ignored-result rule; lint-rule fixtures; declared purity pinned) | {{STATE}} | {{DETAIL}} |
 | 4 | New code covered by non-trivial tests | {{STATE}} | manual review |
-| 5 | Documentation updated | {{STATE}} | manual review |
+| 4b | Implemented state transitions covered | {{STATE}} | manual review — enumerate implicit state machines in code the change touches; every implemented transition entered by a test or stated unreachable; re-audit when code starts retaining state |
+| 5 | Documentation updated (names in sync, removed names swept, paths/links resolve case-exact, mirrors updated together, decision records cross-checked) | {{STATE}} | runner: sync checks plus decision-record references exist and resolve; manual: decision-record substance |
 | 6 | Type checking passes | {{STATE}} | {{DETAIL}} |
-| 7 | Build / compile succeeds | {{STATE}} | {{DETAIL}} |
-| 8 | Security / secrets checks pass | {{STATE}} | {{DETAIL}} |
-| 9 | Change reviewed | {{STATE}} | manual |
+| 7 | Build / compile succeeds (countable build-output claims reproduced, packaging smoke where claimed) | {{STATE}} | runner: claims reproduced, packaging smoke; manual: prose claim substance |
+| 8 | Security / secrets checks pass (no real secrets in docs/examples, workspace secret scan clean) | {{STATE}} | {{DETAIL}} |
+| 9 | Change reviewed (runner run on this diff first, evidence names the diff) | {{STATE}} | manual |
 | 10 | Tracker / ticket reconciled | {{STATE}} | manual |
 | 11 | Implementation aligns with functional & technical specs | {{STATE}} | manual review vs {{SPEC_LOCATION}} |
 | 12 | Agent skill structure validates | {{STATE}} | `npx --yes skills-ref validate <skill-directory>` for each detected skill |
+| 13 | Functional core / imperative shell boundary | {{STATE}} | manual review — for changes touching domain logic: domain modules import no I/O; clock/env/network injected; one decode path; when unclear, apply and record the uncertainty |
 
 State legend: **applies** (must pass), **no-op** (does not apply, reason
 given), **gap** (should apply but not yet possible, tracked as work).

@@ -304,6 +304,60 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(parsed["input_tokens"], 4)
 
 
+class LiveSuiteShimBindingTests(unittest.TestCase):
+    """Pins the per-eval session directory: one shim per eval, in its own dir.
+
+    A single long-lived shim would bind the first eval's session directory
+    forever, silently running every later eval's model subprocess there.
+    """
+
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_each_eval_runs_its_shim_in_its_own_session_dir(self):
+        evals = [
+            {"id": 5, "expectations": []},
+            {"id": 6, "expectations": []},
+        ]
+        servers = []
+        bound = []
+
+        def fake_start_shim(model, session_cwd, timeout):
+            if servers:
+                # The previous eval's shim must already be closed by the
+                # time its replacement starts.
+                servers[-1].shutdown.assert_called_once()
+                servers[-1].server_close.assert_called_once()
+            server = mock.MagicMock()
+            server.server_address = ("127.0.0.1", 0)
+            servers.append(server)
+            bound.append(Path(session_cwd))
+            return server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with mock.patch.object(self.mod, "start_shim",
+                                   side_effect=fake_start_shim), \
+                 mock.patch.object(self.mod, "extract_fixture",
+                                   return_value=out / "fixture"), \
+                 mock.patch.object(self.mod, "plant_scenario_file",
+                                   return_value=None), \
+                 mock.patch.object(
+                     self.mod, "run_detector",
+                     return_value=(True, out / "deterministic.json")), \
+                 mock.patch.object(
+                     self.mod, "run_seam",
+                     return_value=(0, json.dumps({"result": {"status": "ok"}}),
+                                   "")):
+                self.mod.run_live_suite(evals, "m", out / "skill", out, 30)
+        self.assertEqual([p.name for p in bound],
+                         ["shim-sessions-eval-5", "shim-sessions-eval-6"])
+        self.assertEqual(len({p.parent for p in bound}), 1)
+        for server in servers:
+            server.shutdown.assert_called_once()
+            server.server_close.assert_called_once()
+
+
 class IndexWritingTests(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()

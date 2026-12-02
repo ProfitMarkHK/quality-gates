@@ -132,6 +132,12 @@ against any functional or technical specification the project has (gate 11).
 Look in `docs/`, `spec/`, `specs/`, API schemas, and the tracker. If no spec
 exists, state that as a no-op or a gap rather than ignoring it.
 
+Gate 4's test-quality bar is defined in `references/good-tests.md`. Read
+that reference when judging Gates 4 and 4b (state-transition coverage);
+Gate 13 (functional core / imperative shell boundary) is judged from its
+catalog criteria. All three are judgement gates: the checklist enforces
+them by reference, the runner does not run them.
+
 For agent skill projects (gate 12), run `npx --yes skills-ref validate
 <skill-directory>` once for every detected `SKILL.md` directory. If no agent
 skill is detected, record a no-op. If the validator cannot run, record a gap
@@ -161,15 +167,30 @@ Record no-ops and gaps in the checklist.
 Define a single command that runs every automated gate and exits non-zero on
 any failure. This lets the same gates run in a pre-commit hook and in
 merge automation without special setup. Not all gates run in the runner. Gates 4
-(coverage), 5 (docs), 9 (review), 10 (ticket), and 11 (spec alignment) require
+(test quality), 4b (state-transition coverage), 5 (docs), 9 (review), 10
+(ticket), 11 (spec alignment), and 13 (core/shell boundary) require
 human judgement and are not in scope for the runner. Gate 12 is automated when
 the target contains Agent Skills and belongs in the runner when the project has
 one. Gate 3's complexity budget (strict max 10 per function/method, tests
 excluded, no grandfathering) is automated wherever Gate 3 applies and belongs
 in the runner alongside the linters. For example, Python targets run
 `ruff check --select C901` scoped to source (plus strict
-`xenon --max-absolute B` where the project adopts the companion). Manual gates are enforced by the done-done block referencing the checklist,
-not by a command.
+`xenon --max-absolute B` where the project adopts the companion). The catalog's
+deterministic sub-checks — Gate 3's ignored-result lint, lint-rule fixtures, and
+declared purity; Gate 5's documented-name sync, removed-name sweep, path and
+link check, mirror and checklist sync, and the decision-record runner part
+(the record, its index entry, and the call-site reference exist and their
+links resolve); Gate 7's countable-fact claim reproducibility (file counts,
+generated artifact names, command exit results match the runner's actual
+output) and release and packaging smoke; Gate 8's secret-in-docs lint and
+workspace secret scan — are likewise mechanical and belong in the runner
+wherever they apply, even though the judgement cores of gates 4, 5, 9, 10,
+and 11 stay manual: whether this change actually deviates from or implements
+a recorded decision, and whether a prose claim's substance is true, are
+reviewer judgement, not runner checks. The review gate requires the runner to
+have been executed on the diff, with the recorded evidence naming the diff
+(commit hash or diff hash). Manual gates are enforced by the done-done block
+referencing the checklist, not by a command.
 
 - If the project already has one (`make check`, `./scripts/check.sh`, an
   `npm run check`), reuse it and note any applicable gate it is missing.
@@ -256,6 +277,9 @@ configured is not).
 
 - `references/gate-catalog.md`. The menu of gates, the three-state decision
   rule, and what to do when a gate fails. Read in Phase 2.
+- `references/good-tests.md`. The test-quality bar for Gate 4: assertion
+  independence, the three failure smells, and the state-transition audit
+  method for Gate 4b. Read when judging Gates 4 and 4b.
 - `references/agent-instructions.md`. File conventions and idempotent edit
   rules for CLAUDE.md, AGENTS.md, Copilot, and Cursor. Read in Phase 4.
 - `references/llm-assessment.md`. The optional assessment's execution,

@@ -526,8 +526,14 @@ def run_live_suite(
         for eval_def in evals:
             session_cwd = out / f"shim-sessions-eval-{eval_def['id']}"
             session_cwd.mkdir(parents=True, exist_ok=True)
-            if server is None:
-                server = start_shim(model, session_cwd, timeout)
+            # One shim per eval: the handler's session cwd is bound once at
+            # start_shim time, so a single long-lived server would run every
+            # eval's model subprocess in the first eval's directory. Evals are
+            # serial, so close the previous shim before binding the next.
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+            server = start_shim(model, session_cwd, timeout)
             endpoint = (
                 f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
             )

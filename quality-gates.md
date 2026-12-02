@@ -86,6 +86,19 @@ function. Do not raise the threshold to force a pass.
 If no linter applies, this gate is a no-op, but state it explicitly,
 not silently skipped.
 
+The lint gate also carries three mechanical checks, scoped to the change
+under review: an ignored-result rule flags discarded return values and
+unchecked exit codes of real calls, so a check cannot silently pass by
+ignoring a failure; every custom lint or static rule the project itself
+wrote or configured for this change — a custom lint rule, a grep gate, a
+wrapper script with its own check — has a fixture that demonstrates the
+rule fires (the linter's upstream built-in rules are out of scope); and
+where code declares a purity property (clock-free, no I/O, no network), a
+static check or test pins it. A violation the change itself introduces —
+a custom rule it adds with no fixture, a purity declaration it makes with
+nothing pinning it — fails the gate; pre-existing violations outside the
+diff are gaps to schedule, not silent passes.
+
 ### 4. New code is covered by non-trivial tests
 
 New code is subject to tests that evaluate complex, real-world application
@@ -102,6 +115,36 @@ behaviour rather than just surface-level correctness.
 returns without error, or that a log line contains a string, does not meet this
 threshold.
 
+The standing question for every test: if a realistic bug were introduced,
+would this test fail? A test that would still pass is restating the
+implementation, not testing it. Three smells look like coverage but can pass
+while the behaviour under test is wrong:
+
+- **Circular assertion** — the expected value is computed with the code under
+  test, so both sides move together and a wrong formula passes.
+- **Vacuous pass** — a guard means the real assertion never runs; an empty
+  response passes as success.
+- **Masking fixture** — the fixture never enters the branch under test, so
+  wrong behaviour passes as correct.
+
+### 4b. Implemented state transitions are covered *(if applicable)*
+
+Code that retains state across calls — caches, cursors, retry state, guards,
+dedupe sets, freshness stamps, iteration budgets — implies state machines that
+are rarely declared anywhere. Enumerate the implicit state machines of the new
+or changed code, and enter every transition it implements with a test — or
+state why it is unreachable — especially the failure and edge transitions: a
+rejected request evicted so the next call retries, a runaway-loop guard
+firing, a failed fetch leaving no cache entry, a newer record not downgraded
+by a stale one, duplicates collapsing, an iteration budget honoured. Test
+through observable effects (call counts, recorded arguments, output contents,
+order) when the state itself is not exposed.
+
+A transition in code the change touches that no test enters fails this
+gate. Untested transitions in code the change does not touch are a gap to
+schedule, not a reason to drop the gate. Stateless code makes this gate a
+no-op; state it, and re-audit when code starts retaining state.
+
 ### 5. Documentation is updated
 
 Documentation is kept in sync with the changes made. This includes:
@@ -114,6 +157,22 @@ Documentation is kept in sync with the changes made. This includes:
 Documentation that is out of sync with the code is treated as a bug. It is not
 acceptable to leave it stale and move on.
 
+Mechanical checks scoped to the change keep the sync honest: every name the
+change introduces or renames (environment variables, flags, commands,
+scripts) appears in the documentation with the same spelling; names the
+change removes are gone from the documentation and checklists too, not
+just from the code; paths and links in changed documentation and
+agent-instruction files resolve, with exact case matching against the
+tracked file list; mirrored documents (a gate list and its catalog, a spec
+and its checklist) are updated together or not at all; and where the
+project keeps decision records (ADRs, memo documents), a change that
+deviates from or implements a recorded decision says so in the record, at
+the call site, and in the record index. Any of these the change itself
+breaks — a name, a path, one side of a mirrored pair, a record, call site,
+or index — fails the gate; pre-existing drift outside the diff is a gap to
+schedule, and for a mirrored pair a gap applies only when the other side
+lives outside the repository.
+
 ### 6. Type checking passes *(if applicable)*
 
 Projects written in statically typed languages must pass the type-checker without
@@ -124,6 +183,17 @@ well-formatted but still contain type errors.
 
 Projects with a build or compile step must pass it. For interpreted or scripted
 projects without one, state this gate as a no-op.
+
+Where the change makes factual claims about build output — file counts,
+generated artifacts, sizes, command results — the runner command
+reproduces them, and tracked build output stays current with the sources.
+A factual claim the change itself makes that the runner cannot reproduce
+fails the gate: correct the claim or the code. A gap applies only when
+the tooling to reproduce is genuinely missing, and then the prerequisite
+is stated. Where the change claims a packaging path works, exercise it:
+run the pack, build, or package command plus the dependency audit the
+project's CI runs, where one exists. Where the packaging path cannot run
+locally, state the prerequisite and record a gap.
 
 ### 8. Security and secrets checks pass *(if applicable)*
 
@@ -136,11 +206,30 @@ Relevant security scans pass. For example:
 > **Warning:** Do not commit or push secrets to repositories, even transiently.
 > Treat exposed credentials as compromised immediately.
 
+Two mechanical checks scope this to the diff: changed documentation and
+examples never instruct typing real secret values — no `KEY=value` line
+with a real-looking secret, no password on a command line; placeholder
+forms only — and a secret scan over the changed files and the working
+tree (tracked files plus untracked files that are not git-ignored; a
+git-ignored `.env` is the correct local home for secrets and is not
+scanned, opened, or quoted) finds no credential material, using the
+project's existing scanner where one exists. The scan reports file paths
+only, never secret values, and gate evidence must not paste scan output
+containing values.
+
 ### 9. The change has been reviewed *(if applicable)*
 
 Code changes have been reviewed by an appropriate reviewer. Peer review is not
 automated and cannot be a gate that always passes. If the process requires a
 review, the task is not done until one has been obtained.
+
+Review also carries two process rules: before the first review round, the
+project's own runner is executed on this diff and its result recorded — a
+review request without that record fails — and gate evidence names the
+diff it covers (a commit hash or a diff hash). Evidence describing a
+different base than the checkout does not count: it is not a pass and not
+a gap to schedule; rerun the runner on the current diff before requesting
+review.
 
 ### 10. Associated Jira tickets match project reality *(if applicable)*
 
@@ -185,6 +274,35 @@ directory name and its frontmatter `name`. If the project contains no `SKILL.md`
 state this gate as a no-op. If the validator or its package runtime is
 unavailable for a project that contains skills, record a gap with the exact
 missing prerequisite.
+
+### 13. Functional core / imperative shell boundary *(if applicable)*
+
+Domain logic stays unit-testable: I/O effects, wall-clock time, environment
+reads, and randomness live in the shell and are passed into the core as
+arguments. Where the project has a recognizable domain core (pricing, policy,
+validation, decoding, scheduling rules), check that:
+
+- Modules holding domain or policy logic do not import the I/O modules (the
+  HTTP client, the server framework, the process environment).
+- The wall clock, environment, network, and randomness are read in the shell
+  and injected, so every domain rule can be tested deterministically without
+  the real clock or network.
+- External data is decoded once where it enters; downstream logic works on
+  the decoded form, and no handler returns raw external records around the
+  decoder.
+
+This is a judgement gate, enforced by the checklist rather than a runner
+command. The gate applies to any task that adds or changes domain logic, or
+the modules that carry it. Deciding whether a recognizable domain core
+exists is the same kind of judgement call as Gates 4 and 11 — record the
+state and the reason either way; once the gate applies, the three criteria
+are binary. Projects with no recognizable domain core (script collections,
+thin glue or adapter services) state a no-op with its reason; when the
+question is genuinely unclear, apply the gate and record the uncertainty
+rather than recording a no-op for code you are about to change. A criterion
+violated in code the change touches fails the gate; a violation in code the
+change does not touch is a gap to schedule — extraction or seam work — not a
+blocker on every unrelated small change.
 
 ---
 
@@ -232,7 +350,8 @@ make check          # or: ./scripts/check.sh
 
 The gate runner should produce clear output and exit non-zero on any automated
 failure, so that it can be used in pre-commit hooks and merge automation. Some
-gates, such as test quality, documentation, review, ticket reconciliation, and
+gates, such as test quality, state-transition coverage, the functional core /
+imperative shell boundary, documentation, review, ticket reconciliation, and
 specification alignment, require human judgement and remain checklist items,
 not runner commands.
 
