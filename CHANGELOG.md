@@ -6,6 +6,60 @@ tagged release. See `docs/deployment-readiness.md`.
 
 ## Unreleased
 
+### Behaviour-focused tests: the exceptions are now explicit
+
+Gate 4 required tests to be "independent of implementation detail where
+appropriate" and never said when it was not appropriate. The reverse
+question was also missing: the "realistic bug" test catches a test that
+cannot fail, not one that breaks on a correct refactor.
+
+`references/good-tests.md` gains a section, "When an assertion may depend on
+the implementation", listing the four acceptable cases and the limit on each:
+an exchange at a boundary the code does not own (clock, network endpoint,
+queue, database), unexposed state under Gate 4b (recorded at such a boundary,
+no test-only hooks on internal functions), a performance or security
+requirement, and a pin on a declared property of the source (Gate 3e). The
+opening bar and the Gate 4b audit step point at it, and the pre-submission
+checklist asks whether the test would survive a behaviour-preserving
+refactor. `gate-catalog.md` Gate 4 carried no independence criterion at all
+and now states the rule and the four exceptions; its Gate 4b bullet names the
+boundary limit. `quality-gates.md` Gate 4 drops "where appropriate" for the
+same four exceptions, and the `SKILL.md` reference list mentions them.
+
+Gates run after the change: `python3 scripts/validate_skill.py` — OK (exit
+0); `npx --yes skills-ref validate skill/quality-gates` — valid skill (exit
+0). `python3 scripts/package_skill.py` rebuilt
+`dist/quality-gates.skill` without errors, so the packaged skill matches the
+source. Example leakage (repo gate 5): no language-specific example was touched,
+a no-op. Behavioural eval re-test, 2026-12-05, fixture evals 0-4 with and
+without the change
+(`python3 scripts/run_evals_opencode.py --suite fixtures --baseline-ref
+HEAD`), scored by reading the output trees, with no catalog example leaking
+into a project of the wrong language. Two models were needed because the
+first hit its free usage limit mid-run (HTTP 429, `provider.free-limit`),
+which left evals 2-4 as infrastructure failures on that model, not results;
+they were re-run on OpenCode Go.
+
+| Eval | Model | With the change | Without |
+|---|---|---|---|
+| 0 | `opencode/big-pickle` | 6/6 | 6/6 |
+| 1 | `opencode/big-pickle` | 7/7 | 7/7 |
+| 2 | `opencode-go/deepseek-v4.1-flash` | 6/6 | 5/6 |
+| 3 | `opencode-go/deepseek-v4.1-flash` | 7/7 | 7/7 |
+| 4 | `opencode-go/deepseek-v4.1-flash` | 4/4 | 4/4 |
+
+The one missed expectation is in the baseline arm of eval-2: without the
+change, the agent wrote a round-trip test and marked the test gates as
+applying, instead of flagging the absence of tests as a gap as the
+expectation asks. The arm with the change flagged it as a gap. No
+expectation failed in an arm that carried the change.
+
+Scope of what ran: the five fixture evals exercise the skill's setup phases,
+where the changed Gate 4 text is only read. None asks the agent to judge a
+test suite, so the new exceptions list has not yet been exercised on real
+tests. Scoring was done once, by the agent that made the change; an
+independent second scoring has not been run.
+
 ### OpenCode as a local eval provider
 
 New repo dev script `scripts/run_evals_opencode.py` (stdlib only, not part

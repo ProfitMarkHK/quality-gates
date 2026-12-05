@@ -278,8 +278,8 @@ configured is not).
 - `references/gate-catalog.md`. The menu of gates, the three-state decision
   rule, and what to do when a gate fails. Read in Phase 2.
 - `references/good-tests.md`. The test-quality bar for Gate 4: assertion
-  independence, the three failure smells, and the state-transition audit
-  method for Gate 4b. Read when judging Gates 4 and 4b.
+  independence and its four exceptions, the three failure smells, and the
+  state-transition audit method for Gate 4b. Read when judging Gates 4 and 4b.
 - `references/agent-instructions.md`. File conventions and idempotent edit
   rules for CLAUDE.md, AGENTS.md, Copilot, and Cursor. Read in Phase 4.
 - `references/llm-assessment.md`. The optional assessment's execution,

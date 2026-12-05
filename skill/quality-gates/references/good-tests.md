@@ -7,9 +7,15 @@ tests.
 
 ## The bar every unit test must clear
 
-**The assertion must be independent of the implementation.** The standing
-question: if a realistic bug were introduced, would this test fail? A test
-that would still pass is restating the implementation, not testing it.
+**The assertion must be independent of the implementation.** The only
+exceptions are the four listed under "When an assertion may depend on the
+implementation". The standing question: if a realistic bug were introduced,
+would this test fail? A test that would still pass is restating the
+implementation, not testing it.
+
+Ask the reverse as well: would this test still pass after a refactor that
+changes no behaviour? If not, the test is coupled to the implementation
+unless one of the four exceptions covers it.
 
 A good unit test:
 
@@ -36,6 +42,33 @@ invariants rather than exact step sequences, and may legitimately touch the
 live network or record an explicit skip when the environment has no data.
 The independence question applies to them unchanged; the other criteria on
 this list are unit-test criteria.
+
+## When an assertion may depend on the implementation
+
+Four kinds of assertion may legitimately fail when the code behind them is
+refactored. Each is acceptable only in the form given here.
+
+- **An exchange at a boundary the code does not own.** What the code sends to
+  or accepts from a clock, a network endpoint, a queue, or a database can be
+  recorded and asserted directly, because the exchange is part of the
+  behaviour. Record it at that boundary. Do not record calls between the
+  code's own parts.
+- **State the code does not expose (Gate 4b).** When a transition produces no
+  observable output, assert the call counts, arguments, and order that the
+  transition produces. Record them at a boundary from the first case where
+  one exists. Do not add a hook to an internal function only so a test can
+  observe it.
+- **A performance or security requirement.** When a latency limit, a memory
+  limit, or an authorisation check is itself a requirement, a test asserts on
+  it directly, even though the fast or safe implementation is part of "how".
+- **A declared property of the source.** When a decision record or an in-code
+  comment declares that code is clock-free, does no I/O, or makes no network
+  call, a lint rule or source search may test the source text. Gate 3e
+  governs these pins, and this reference does not judge them.
+
+Outside these four, a test that fails after a behaviour-preserving refactor
+fails Gate 4. Fix: assert on outputs or state, or on an exchange at a
+boundary.
 
 ## Three failure smells
 
@@ -72,7 +105,9 @@ would catch.
    decorative.
 4. Can a second reviewer verify the expected outcome without reading the
    implementation?
-5. If the code retains state across calls, which transition does this test
+5. Would this test still pass after a refactor that changes no behaviour?
+   If not, which of the four exceptions covers it?
+6. If the code retains state across calls, which transition does this test
    enter? (Gate 4b.)
 
 ## The state-transition audit (Gate 4b)
@@ -95,7 +130,9 @@ The audit:
    duplicates collapsing; an iteration budget honoured.
 3. **Test through observable effects.** State is usually not exposed, so
    assert transitions by what can be observed: call counts, recorded
-   arguments, output contents, and order.
+   arguments, output contents, and order. Record them at a boundary the code
+   does not own where one exists. The limits are in "When an assertion may
+   depend on the implementation".
 
 The gap pattern this audit exists for: happy-path transitions get tested
 naturally, while failure and edge transitions the author took care to
