@@ -197,6 +197,15 @@ wrong (each described in `references/good-tests.md`):
 - **Masking fixture** — the fixture never enters the branch under test, so
   wrong behaviour passes as correct.
 
+Tests stay independent of the implementation. Four exceptions are allowed,
+each defined in `references/good-tests.md`: an exchange at a boundary the
+code does not own (a clock, network endpoint, queue, or database), state the
+code does not expose (Gate 4b), a performance or security requirement, and a
+pin on a declared property of the source (Gate 3e). Ask a second question of
+every test: would it still pass after a refactor that changes no behaviour?
+A test that would fail is coupled to the implementation unless one of the
+four exceptions covers it.
+
 - Applies to any task that adds or changes code. When the changed code
   retains state across calls, also apply Gate 4b.
 
@@ -220,7 +229,8 @@ stamp; a convergence loop with a budget. The audit method is in
   failed fetch leaving no cache entry, a newer record not downgraded by a
   stale one, duplicates collapsing, an iteration budget honoured.
 - Test transitions through observable effects when state is not exposed: call
-  counts, recorded arguments, output contents, order.
+  counts, recorded arguments, output contents, order. Record them at a
+  boundary the code does not own where one exists.
 - **Fails** when an implemented transition in any code the change touches is
   entered by no test and shown unreachable by no stated reason. Touching the
   module means bringing its transitions under test. Fix before done-done.

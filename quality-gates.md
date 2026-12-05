@@ -108,8 +108,8 @@ behaviour rather than just surface-level correctness.
 - Exercise meaningful logic paths, not just call counts or exit codes
 - Assert on outputs or state, not only on the presence of log lines
 - Cover edge cases and error paths, not only the happy path
-- Are independent of implementation detail where appropriate (behaviour, not
-  just structure)
+- Are independent of implementation detail (behaviour, not just structure),
+  except in the four cases below
 
 **Trivial tests are not sufficient.** A test that asserts only that a function
 returns without error, or that a log line contains a string, does not meet this
@@ -126,6 +126,21 @@ while the behaviour under test is wrong:
   response passes as success.
 - **Masking fixture** — the fixture never enters the branch under test, so
   wrong behaviour passes as correct.
+
+Independence has four exceptions. A test may depend on the implementation
+when it asserts on:
+
+- an exchange at a boundary the code does not own: a clock, a network
+  endpoint, a queue, or a database
+- state the code does not expose (Gate 4b)
+- a performance or security requirement, such as a latency limit or an
+  authorisation check
+- a declared property of the source text, such as a pinned no-I/O rule
+  (the purity pin in Gate 3)
+
+Outside these four, ask the reverse of the standing question: would this
+test still pass after a refactor that changes no behaviour? A test that would
+fail is coupled to the implementation.
 
 ### 4b. Implemented state transitions are covered *(if applicable)*
 
