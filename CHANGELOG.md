@@ -6,6 +6,30 @@ tagged release. See `docs/deployment-readiness.md`.
 
 ## Unreleased
 
+### Prefer construction over a test for an impossible state
+
+`references/good-tests.md` gains a seventh pre-submission question: whether a
+test only asserts that an invalid state cannot occur. If a constructor, sum
+type, or parse boundary could make the state unrepresentable, it prefers the
+construction and a boundary test that valid input is accepted and invalid
+input rejected. The test stays when the invariant is external, the language
+cannot express it, or a cast or escape hatch bypasses the construction. This
+is a reference-only nudge, not a new gate: no catalog entry, checklist row,
+detector evidence, or packaging change (the package stays at 18 files).
+
+Gates run after the change: `python3 scripts/validate_skill.py` reported OK
+(exit 0); `npx --yes skills-ref validate skill/quality-gates` reported a valid
+skill (exit 0); `python3 scripts/package_skill.py` produced the packaged skill
+with 18 files. The behavioural eval re-test that this repo requires for a
+change to `references/` ran on the same diff: evals 0-3 passed 26/26
+assertions with the change and 26/26 without it, and eval-4 (idempotency)
+passed 4/4 in both arms, for 30/30 each, no regression. Eval-4 first hit
+provider quota on `opencode/big-pickle` and on `opencode-go/deepseek-v4.1-flash`;
+those are infrastructure failures, not results, and it was re-run on
+`opencode/subq-savant-1.4-free`. Scoring was done by the agent that made the
+change; no independent second scoring was run. The unit tests do not read this
+reference, so they were not re-run.
+
 ### Behaviour-focused tests: the exceptions are now explicit
 
 Gate 4 required tests to be "independent of implementation detail where

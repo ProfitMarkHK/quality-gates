@@ -90,6 +90,14 @@ checklist before tagging a release or sharing the packaged `.skill` file.
   (evals 0-4, with and without the good-tests change) accompany that
   content change's own record.
 
+- **Iteration 7, 2026-12-08.** Construction-over-test reference question in
+  `good-tests.md`. Evals 0-3 passed 26/26 assertions with the change and 26/26
+  without it; eval-4 passed 4/4 in both arms, for 30/30 each, no regression.
+  Eval-4 was re-run on `opencode/subq-savant-1.4-free` after the default free
+  model and OpenCode Go both reported quota exhaustion, which is an
+  infrastructure failure rather than a result. Scoring was done by the agent
+  that made the change; no independent second scoring was run.
+
 ## Deferred items
 
 - **Description trigger accuracy.** The `SKILL.md` description has not been
