@@ -109,6 +109,12 @@ would catch.
    If not, which of the four exceptions covers it?
 6. If the code retains state across calls, which transition does this test
    enter? (Gate 4b.)
+7. Does it only assert that an invalid state cannot occur? If a constructor,
+   sum type, or parse boundary could make the state unrepresentable, prefer the
+   construction and keep a boundary test that valid input is accepted and
+   invalid input rejected. Keep the test when the invariant is external, the
+   language cannot express it, or a cast or escape hatch bypasses the
+   construction.
 
 ## The state-transition audit (Gate 4b)
 
