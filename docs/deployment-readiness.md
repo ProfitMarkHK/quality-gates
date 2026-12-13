@@ -98,6 +98,17 @@ checklist before tagging a release or sharing the packaged `.skill` file.
   infrastructure failure rather than a result. Scoring was done by the agent
   that made the change; no independent second scoring was run.
 
+- **Iteration 8, 2026-12-13.** Narrow-check guidance in `quality-gates.md`
+  criterion 3 and `gate-catalog.md` Gate 3c. Fixtures suite on
+  `opencode/big-pickle`: with the change 23/31 expectations, without it 24/31.
+  Eval-1's with-arm produced no checklist twice, and eval-4's without-arm
+  changed nothing, so the arms are within session variance and show no
+  regression attributable to this prose-only change. Two with-arm sessions (a
+  600 s timeout and one where the skill was not loaded) were invalid and were
+  rerun. An earlier SubQ run was discarded because most sessions made no gate
+  changes. Scoring was done by the agent that made the change; no independent
+  second scoring was run.
+
 ## Deferred items
 
 - **Description trigger accuracy.** The `SKILL.md` description has not been
