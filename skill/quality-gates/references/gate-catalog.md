@@ -141,6 +141,15 @@ pass.
 - No-op when no tool available to the project can express the check. State
   it.
 
+**Keep the check narrow when the residual is semantic.** When a deterministic
+check covers only the common forms of a rule and the rest can only be judged by
+reading, keep the check narrow and state the principle as a convention in the
+agent-instruction file. A text heuristic that guesses the residual - which other
+calls return promises, whether a value is consumed - produces false positives
+and false confidence. A real type-aware rule is the deterministic alternative,
+and adopting one is a dependency decision. Gates 4 and 4b cover the residual
+until then.
+
 **Lint-rule fixtures. Part of this gate (Gate 3d).** For every custom lint
 or static rule the project itself wrote or configured for this change — a
 custom lint rule, a grep gate, a wrapper script with its own check — a

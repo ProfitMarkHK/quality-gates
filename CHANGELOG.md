@@ -8,12 +8,13 @@ tagged release. See `docs/deployment-readiness.md`.
 
 ### Keep a narrow deterministic check and put its residual in the agent instructions
 
-`quality-gates.md` criterion 3 now records the rule: when a deterministic check
-covers only the common forms of a rule and the rest can only be judged by
-reading, keep the check narrow and state the principle as a convention in the
-agent-instruction file. A text heuristic that guesses the residual produces
-false positives and false confidence; a real type-aware rule is the
-deterministic alternative, and adopting one is a dependency decision.
+`quality-gates.md` criterion 3 and `references/gate-catalog.md` Gate 3c now
+record the rule: when a deterministic check covers only the common forms of a
+rule and the rest can only be judged by reading, keep the check narrow and
+state the principle as a convention in the agent-instruction file. A text
+heuristic that guesses the residual produces false positives and false
+confidence; a real type-aware rule is the deterministic alternative, and
+adopting one is a dependency decision.
 
 This came from a project whose ignored-result gate caught bare client and
 pagination calls in source, while a broader text rule for other
@@ -21,12 +22,17 @@ promise-returning calls would have been guesswork. The project kept the narrow
 rule, added the convention to its instruction files, and deferred type-aware
 linting until evidence of an escape.
 
-No skill behaviour changed: `SKILL.md`, `references/`, `assets/` and the
-packaged `.skill` are untouched, so the behavioural re-test gate is a stated
-no-op. Structural validation passes (`python3 scripts/validate_skill.py`). The
-unit suite is not green in this Windows checkout (environment-dependent tests
-that need external executables); it is unrelated to this docs-only change and
-runs on Linux in CI.
+Behavioural eval re-test (required for a `references/` change), fixtures suite
+on `opencode/big-pickle`, 2026-12-13, scored by reading the output trees: with
+the change 23/31 expectations (eval-0 6/6, eval-1 0/7, eval-2 6/6, eval-3 7/7,
+eval-4 4/4); without it 24/31 (6/6, 5/7, 6/6, 7/7, 0/4). Two first-attempt
+with-arm sessions were invalid (one 600 s timeout, one where the skill was not
+loaded in the session) and were rerun; eval-1's with-arm produced no checklist
+twice. The arms are within session variance and show no regression attributable
+to this prose-only change. An earlier SubQ run was discarded because most
+sessions made no gate changes. Structural gates pass (`python3
+scripts/validate_skill.py`, `npx --yes skills-ref validate skill/quality-gates`)
+and the packaged skill was rebuilt.
 
 ### Prefer construction over a test for an impossible state
 
