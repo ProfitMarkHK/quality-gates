@@ -99,6 +99,14 @@ a custom rule it adds with no fixture, a purity declaration it makes with
 nothing pinning it — fails the gate; pre-existing violations outside the
 diff are gaps to schedule, not silent passes.
 
+When a deterministic check covers only the common forms of a rule and the rest
+can only be judged by reading, keep the check narrow and state the principle as
+a convention in the agent-instruction file. A text heuristic that guesses the
+residual — which other calls return promises, whether a value is consumed —
+produces false positives and false confidence. A real type-aware rule is the
+deterministic alternative, and adopting one is a dependency decision. Review
+gates cover the residual until then.
+
 ### 4. New code is covered by non-trivial tests
 
 New code is subject to tests that evaluate complex, real-world application
