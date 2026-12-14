@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -161,6 +162,82 @@ def preflight() -> None:
     missing = [name for name in ("opencode", "git") if shutil.which(name) is None]
     if missing:
         raise SystemExit(f"error: required binaries not found on PATH: {', '.join(missing)}")
+    exe = shutil.which("opencode") or ""
+    if (
+        exe.lower().endswith(".ps1")
+        and not (shutil.which("pwsh") or shutil.which("powershell"))
+        and _native_opencode_exe(exe) is None
+    ):
+        raise SystemExit(
+            "error: opencode resolves to a .ps1 shim but no PowerShell "
+            "(pwsh or powershell) is on PATH"
+        )
+
+
+def _native_opencode_exe(shim: str) -> str | None:
+    """Find the executable an npm shim forwards to, if it is installed.
+
+    cmd.exe and Windows PowerShell re-parse arguments before forwarding them:
+    a multi-line prompt is truncated at the first line break and quotes or
+    %VAR% get mangled. Running the native binary avoids that re-parse.
+    """
+    shim_path = Path(shim)
+    sibling = shim_path.with_suffix(".exe")
+    if sibling.is_file():
+        return str(sibling)
+    try:
+        text = shim_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for match in re.finditer(r'"([^"\r\n]+\.exe)"', text, re.IGNORECASE):
+        candidate = match.group(1)
+        candidate = candidate.replace("%~dp0", str(shim_path.parent))
+        candidate = candidate.replace("%dp0%", str(shim_path.parent))
+        candidate = candidate.replace("$basedir", str(shim_path.parent))
+        exe_path = Path(candidate)
+        if exe_path.is_file() and "opencode" in exe_path.name.lower():
+            return str(exe_path)
+    return None
+
+
+def opencode_command(*args: str) -> list[str]:
+    """Build the argv that launches the OpenCode CLI on this platform.
+
+    On Windows npm installs shims (opencode.cmd, opencode.ps1, an
+    extensionless script) rather than opencode.exe, and CreateProcess cannot
+    launch those directly. Prefer the native executable a shim points at;
+    otherwise .cmd/.bat go through cmd.exe and .ps1 through PowerShell.
+    """
+    exe = shutil.which("opencode")
+    if os.name != "nt" or not exe:
+        return ["opencode", *args]
+    lowered = exe.lower()
+    if lowered.endswith((".cmd", ".bat", ".ps1")):
+        native = _native_opencode_exe(exe)
+        if native:
+            return [native, *args]
+    if lowered.endswith((".cmd", ".bat")):
+        # Last resort: a timeout kills cmd.exe, not the opencode grandchild
+        # that holds the pipes, so the fallback can hang on timeout.
+        return ["cmd", "/c", exe, *args]
+    if lowered.endswith(".ps1"):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if shell:
+            return [shell, "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", exe, *args]
+    return [exe, *args]
+
+
+def run_opencode_cli(
+    *args: str, cwd: Path, timeout: int,
+) -> subprocess.CompletedProcess:
+    """Run the OpenCode CLI with captured, UTF-8-decoded output."""
+    return subprocess.run(
+        opencode_command(*args),
+        cwd=str(cwd), capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, timeout=timeout,
+    )
 
 
 def stripped_llm_env() -> dict[str, str]:
@@ -228,12 +305,13 @@ def run_opencode_session(
 ) -> tuple[bool, str, str]:
     """One headless session. Returns (ok, agent_text, raw_output_or_reason)."""
     try:
-        proc = subprocess.run(
-            ["opencode", "run", "-m", model, "--auto", "--archived",
-             "--format", "json", prompt],
-            cwd=str(cwd), capture_output=True, text=True,
-            stdin=subprocess.DEVNULL, timeout=timeout,
+        proc = run_opencode_cli(
+            "run", "-m", model, "--auto", "--archived",
+            "--format", "json", prompt,
+            cwd=cwd, timeout=timeout,
         )
+    except OSError as exc:
+        return False, "", f"could not launch opencode: {exc}"
     except subprocess.TimeoutExpired as exc:
         partial = exc.stdout if isinstance(exc.stdout, str) else ""
         if isinstance(exc.stdout, bytes):
@@ -242,8 +320,8 @@ def run_opencode_session(
             f"TIMEOUT after {timeout}s (partial output preserved in "
             "transcript-raw.txt)\n{partial}"
         )
-    raw = proc.stdout + proc.stderr
-    agent_text = extract_agent_text(proc.stdout)
+    raw = (proc.stdout or "") + (proc.stderr or "")
+    agent_text = extract_agent_text(proc.stdout or "")
     if proc.returncode != 0:
         return False, agent_text, f"opencode exited {proc.returncode}\n{raw}"
     if not agent_text.strip():
@@ -315,6 +393,8 @@ def run_detector(skill_dir: Path, fixture: Path, out: Path) -> tuple[bool, Path]
         [sys.executable, str(skill_dir / "scripts" / "detect_project.py"),
          str(fixture), "--json"],
         capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     ok = proc.returncode == 0
     out_json.write_text(proc.stdout or proc.stderr, encoding="utf-8")
@@ -334,7 +414,8 @@ def run_seam(
         [sys.executable, str(skill_dir / "scripts" / "llm_assessment_execute.py"),
          str(fixture), str(deterministic)],
         cwd=str(config_dir), capture_output=True, text=True,
-        env=stripped_llm_env(),
+        encoding="utf-8", errors="replace",
+        env={**stripped_llm_env(), "PYTHONIOENCODING": "utf-8"},
     )
     (out / "result.json").write_text(proc.stdout, encoding="utf-8")
     (out / "seam-stderr.log").write_text(proc.stderr, encoding="utf-8")
@@ -429,18 +510,17 @@ class ShimHandler(BaseHTTPRequestHandler):
             self._json(500, {"error": {"message": f"shim error: {exc}"}})
 
     def _run_model(self, prompt: str) -> str:
-        proc = subprocess.run(
-            ["opencode", "run", "-m", self.model, "--archived",
-             "--format", "json", prompt],
-            cwd=self.session_cwd, capture_output=True, text=True,
-            stdin=subprocess.DEVNULL, timeout=self.timeout,
+        proc = run_opencode_cli(
+            "run", "-m", self.model, "--archived",
+            "--format", "json", prompt,
+            cwd=self.session_cwd, timeout=self.timeout,
         )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"model subprocess exited {proc.returncode}; "
-                f"stderr tail: {proc.stderr[-300:]}"
+                f"stderr tail: {(proc.stderr or '')[-300:]}"
             )
-        return extract_agent_text(proc.stdout)
+        return extract_agent_text(proc.stdout or "")
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("shim: " + (fmt % args) + "\n")
