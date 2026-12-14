@@ -6,6 +6,31 @@ tagged release. See `docs/deployment-readiness.md`.
 
 ## Unreleased
 
+### Launch the OpenCode CLI from the eval runner on Windows
+
+`scripts/run_evals_opencode.py` no longer assumes it can spawn an
+`opencode` executable directly. npm installs `opencode.cmd`,
+`opencode.ps1` and an extensionless script on Windows, and `CreateProcess`
+cannot launch them. A single helper (`opencode_command`) resolves the
+launcher and prefers the native executable a shim forwards to, because
+`cmd.exe` and Windows PowerShell re-parse their arguments: a multi-line
+prompt is truncated at the first line break and quotes or `%VAR%` get
+mangled. When no native executable can be found it falls back to
+`cmd /c` for `.cmd`/`.bat` and to PowerShell (`pwsh` when installed,
+otherwise Windows PowerShell) for `.ps1`; preflight refuses a `.ps1` shim
+with no PowerShell on PATH instead of failing mid-suite. Both spawn sites
+share `run_opencode_cli`, captured output is decoded as UTF-8 with
+`errors="replace"` (the CLI writes UTF-8; Python children are told to do
+the same through `PYTHONIOENCODING`), a missing stream no longer crashes
+the transcript concatenation, and a failed launch is recorded as an
+infrastructure failure instead of raising.
+
+This is repo dev tooling, outside the packaged skill, so the behavioural
+re-test gate is a stated no-op. Structural validation passes and the unit
+suite is green on macOS. On Windows the suite keeps its pre-existing
+environment-dependent failures (POSIX stub scripts that Windows cannot
+execute, and path-separator assertions).
+
 ### Keep a narrow deterministic check and put its residual in the agent instructions
 
 `quality-gates.md` criterion 3 now records the rule: when a deterministic check

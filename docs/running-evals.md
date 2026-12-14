@@ -140,7 +140,9 @@ local run, prefer the OpenCode CLI runner above.
 
 `scripts/run_evals_opencode.py` runs both suites with OpenCode as the model
 provider. It needs only the `opencode` CLI (any configured model, chosen
-with `--model`) and local `git`:
+with `--model`) and local `git`. It runs on Windows too (verified with a
+real session): it launches the native executable an npm shim forwards to,
+falling back to `cmd` or PowerShell when none is found.
 
 ```bash
 # Fixture evals 0-4: blind headless sessions apply the skill to fresh

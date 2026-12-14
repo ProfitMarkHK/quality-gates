@@ -419,6 +419,133 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("opencode", str(caught.exception))
         self.assertIn("git", str(caught.exception))
 
+    def test_ps1_shim_without_powershell_aborts_before_any_session(self):
+        paths = {"opencode": r"C:\npm\opencode.ps1", "git": r"C:\git\git.exe"}
+        with mock.patch.object(self.mod.shutil, "which", paths.get):
+            with self.assertRaises(SystemExit) as caught:
+                self.mod.preflight()
+        self.assertIn("PowerShell", str(caught.exception))
+
+    def test_ps1_shim_with_a_native_exe_does_not_need_powershell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = Path(tmp) / "opencode.ps1"
+            shim.write_text("", encoding="utf-8")
+            (Path(tmp) / "opencode.exe").write_text("", encoding="utf-8")
+            paths = {"opencode": str(shim), "git": "git"}
+            with mock.patch.object(self.mod.shutil, "which", paths.get):
+                self.mod.preflight()
+
+
+class OpencodeCommandTests(unittest.TestCase):
+    """Windows npm installs shims, not opencode.exe; each kind is launched."""
+
+    def setUp(self):
+        self.mod = load_module()
+
+    def _command(self, which, platform="nt", *args):
+        # Patching os.name to "nt" would otherwise make pathlib build a
+        # WindowsPath on this host, so keep the host's Path class.
+        host_path = type(Path("."))
+        with mock.patch.object(self.mod.os, "name", platform), \
+             mock.patch.object(self.mod, "Path", host_path), \
+             mock.patch.object(self.mod.shutil, "which", which.get):
+            return self.mod.opencode_command(*args)
+
+    def test_posix_runs_opencode_directly(self):
+        cmd = self._command({"opencode": "/usr/local/bin/opencode"}, "posix",
+                            "run", "-m", "m", "prompt")
+        self.assertEqual(cmd, ["opencode", "run", "-m", "m", "prompt"])
+
+    def test_windows_exe_runs_directly(self):
+        exe = r"C:\npm\opencode.exe"
+        self.assertEqual(self._command({"opencode": exe}, "nt", "run"),
+                         [exe, "run"])
+
+    def test_windows_cmd_shim_goes_through_cmd(self):
+        exe = r"C:\npm\opencode.cmd"
+        self.assertEqual(self._command({"opencode": exe}, "nt", "run", "p"),
+                         ["cmd", "/c", exe, "run", "p"])
+
+    def test_windows_ps1_shim_goes_through_windows_powershell(self):
+        exe = r"C:\npm\opencode.ps1"
+        shell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        self.assertEqual(
+            self._command({"opencode": exe, "powershell": shell}, "nt", "run"),
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+             "Bypass", "-File", exe, "run"],
+        )
+
+    def test_windows_cmd_shim_prefers_the_native_exe_it_forwards_to(self):
+        # cmd /c re-parses the line, truncating multi-line prompts; the exe
+        # the shim forwards to receives the argv untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "bin" / "opencode.exe"
+            exe.parent.mkdir()
+            exe.write_text("", encoding="utf-8")
+            shim = root / "opencode.cmd"
+            shim.write_text(
+                '@echo off\r\n"%dp0%/bin/opencode.exe" %*\r\n', encoding="utf-8")
+            cmd = self._command({"opencode": str(shim)}, "nt", "run", "p")
+        self.assertEqual(cmd, [str(exe), "run", "p"])
+
+    def test_windows_exe_next_to_the_shim_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = Path(tmp) / "opencode.cmd"
+            shim.write_text("@echo off\r\n", encoding="utf-8")
+            exe = Path(tmp) / "opencode.exe"
+            exe.write_text("", encoding="utf-8")
+            cmd = self._command({"opencode": str(shim)}, "nt", "run")
+        self.assertEqual(cmd, [str(exe), "run"])
+
+    def test_windows_shim_does_not_launch_a_sibling_node_exe(self):
+        # A real npm shim quotes node.exe too; only an opencode executable
+        # may be launched directly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "node.exe").write_text("", encoding="utf-8")
+            shim = root / "opencode.cmd"
+            shim.write_text(
+                '@echo off\r\n"%dp0%/node.exe" "%dp0%/cli.js" %*\r\n',
+                encoding="utf-8")
+            cmd = self._command({"opencode": str(shim)}, "nt", "run")
+        self.assertEqual(cmd, ["cmd", "/c", str(shim), "run"])
+
+    def test_windows_shim_without_a_native_exe_falls_back_to_cmd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = Path(tmp) / "opencode.cmd"
+            shim.write_text("@echo off\r\nnode script.js %*\r\n", encoding="utf-8")
+            cmd = self._command({"opencode": str(shim)}, "nt", "run")
+        self.assertEqual(cmd, ["cmd", "/c", str(shim), "run"])
+
+    def test_windows_ps1_shim_prefers_pwsh_when_installed(self):
+        exe = r"C:\npm\opencode.ps1"
+        self.assertEqual(
+            self._command({"opencode": exe, "pwsh": r"C:\pwsh.exe",
+                           "powershell": r"C:\powershell.exe"}, "nt", "run"),
+            [r"C:\pwsh.exe", "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-File", exe, "run"],
+        )
+
+
+class OpencodeCliTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_argv_comes_from_the_launcher_and_output_decodes_as_utf8(self):
+        proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(self.mod, "opencode_command",
+                               return_value=["OC"]) as command, \
+             mock.patch.object(self.mod.subprocess, "run",
+                               return_value=proc) as run:
+            self.mod.run_opencode_cli("run", "p", cwd=Path("/w"), timeout=5)
+        command.assert_called_once_with("run", "p")
+        run.assert_called_once_with(
+            ["OC"], cwd=str(Path("/w")), capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            stdin=self.mod.subprocess.DEVNULL, timeout=5,
+        )
+
 
 class InfraFailureDetectionTests(unittest.TestCase):
     def setUp(self):
@@ -488,6 +615,82 @@ class SessionFailureTests(unittest.TestCase):
                     )
         self.assertFalse(ok)
         self.assertIn("produced no report text", raw)
+
+    def test_invalid_utf8_output_is_recorded_not_crashed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 0xff is not valid UTF-8; the old locale decode killed the
+            # reader thread and left proc.stdout None.
+            # The shell must emit a raw 0xff byte, so keep \\377 literal.
+            stub_path = self._stub(tmp, "#!/bin/sh\nprintf 'noise \\377\n'\n")
+            with tempfile.TemporaryDirectory() as work:
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ["PATH"] = stub_path + os.pathsep + os.environ["PATH"]
+                    ok, text, raw = self.mod.run_opencode_session(
+                        "m", Path(work), "prompt", timeout=10,
+                    )
+        self.assertFalse(ok)
+        self.assertIsInstance(raw, str)
+        self.assertIn("produced no report text", raw)
+
+    def test_missing_streams_do_not_crash_the_transcript(self):
+        proc = mock.Mock(returncode=1, stdout=None, stderr="boom")
+        with mock.patch.object(self.mod.subprocess, "run", return_value=proc):
+            ok, text, raw = self.mod.run_opencode_session(
+                "m", Path("."), "prompt", timeout=10,
+            )
+        self.assertFalse(ok)
+        self.assertIn("boom", raw)
+
+    def test_session_uses_the_shared_cli_runner(self):
+        proc = mock.Mock(
+            returncode=0, stderr="",
+            stdout='{"type":"text","part":{"text":"ok"}}\n',
+        )
+        with mock.patch.object(self.mod, "run_opencode_cli",
+                               return_value=proc) as run:
+            ok, text, raw = self.mod.run_opencode_session(
+                "m", Path("/w"), "prompt", timeout=10,
+            )
+        self.assertTrue(ok)
+        run.assert_called_once_with(
+            "run", "-m", "m", "--auto", "--archived", "--format", "json",
+            "prompt", cwd=Path("/w"), timeout=10,
+        )
+
+    def test_launch_oserror_is_recorded_not_raised(self):
+        with mock.patch.object(self.mod, "run_opencode_cli",
+                               side_effect=OSError("WinError 193")):
+            ok, text, raw = self.mod.run_opencode_session(
+                "m", Path("."), "prompt", timeout=10,
+            )
+        self.assertFalse(ok)
+        self.assertIn("WinError 193", raw)
+
+    def test_shim_uses_the_shared_cli_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "sessions"
+            session_dir.mkdir()
+            server = self.mod.start_shim("m", session_dir, 30)
+            try:
+                port = server.server_address[1]
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps({"model": "m", "messages": [
+                        {"role": "user", "content": "hi"}]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with mock.patch.object(self.mod, "run_opencode_cli",
+                                       side_effect=RuntimeError("SENTINEL")):
+                    try:
+                        urllib.request.urlopen(request, timeout=10)
+                        self.fail("expected HTTP 500")
+                    except urllib.error.HTTPError as response:
+                        self.assertEqual(response.status, 500)
+                        body = json.loads(response.read().decode("utf-8"))
+            finally:
+                server.shutdown()
+                server.server_close()
+        self.assertIn("SENTINEL", body["error"]["message"])
 
     def test_shim_reports_500_when_the_model_returns_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
