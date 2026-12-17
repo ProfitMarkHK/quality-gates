@@ -33,12 +33,14 @@ execute, and path-separator assertions).
 
 ### Keep a narrow deterministic check and put its residual in the agent instructions
 
-`quality-gates.md` criterion 3 now records the rule: when a deterministic check
+`quality-gates.md` criterion 3 records the rule: when a deterministic check
 covers only the common forms of a rule and the rest can only be judged by
 reading, keep the check narrow and state the principle as a convention in the
 agent-instruction file. A text heuristic that guesses the residual produces
 false positives and false confidence; a real type-aware rule is the
 deterministic alternative, and adopting one is a dependency decision.
+`references/gate-catalog.md` carries the same guidance under Gate 3c, so the
+packaged skill states it too.
 
 This came from a project whose ignored-result gate caught bare client and
 pagination calls in source, while a broader text rule for other
@@ -46,12 +48,15 @@ promise-returning calls would have been guesswork. The project kept the narrow
 rule, added the convention to its instruction files, and deferred type-aware
 linting until evidence of an escape.
 
-No skill behaviour changed: `SKILL.md`, `references/`, `assets/` and the
-packaged `.skill` are untouched, so the behavioural re-test gate is a stated
-no-op. Structural validation passes (`python3 scripts/validate_skill.py`). The
-unit suite is not green in this Windows checkout (environment-dependent tests
-that need external executables); it is unrelated to this docs-only change and
-runs on Linux in CI.
+Because `references/` changed, the behavioural re-test applies. The fixtures
+suite (`scripts/run_evals_opencode.py --suite fixtures --baseline-ref main`)
+was run on the fixed Windows launcher: all five with-skill sessions completed
+and met their expectations - evals 0-4 all produced a grounded checklist with
+stated no-ops and gaps, preserved the existing instruction files, and kept a
+single managed block and a single checklist after a second run. Structural
+validation passes (`python3 scripts/validate_skill.py`). The unit suite keeps
+its pre-existing Windows environment-dependent failures (POSIX stub scripts,
+path separators); CI runs it on Linux.
 
 ### Prefer construction over a test for an impossible state
 
