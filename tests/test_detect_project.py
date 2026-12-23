@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -174,6 +175,96 @@ class DetectComplexityTests(unittest.TestCase):
 
         self.assertEqual(report["complexity"], {})
         self.assertIn("Complexity", summarize(report))
+
+
+class DetectWalkSkipTests(unittest.TestCase):
+    @staticmethod
+    def _write(root, rel, text="x\n"):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_skips_claude_worktrees_but_not_claude_skills(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self._write(root, ".claude/worktrees/copy/SKILL.md",
+                        "---\nname: copy\n---\n")
+            self._write(root, ".claude/worktrees/copy/package.json",
+                        '{"scripts": {"check": "true"}}\n')
+            self._write(root, ".claude/worktrees/copy/index.js",
+                        "console.log(1);\n")
+            self._write(root, ".claude/worktrees/copy/tests/test_copy.py",
+                        "def test_x():\n    pass\n")
+            self._write(root, ".claude/worktrees/copy/spec.md", "# dup\n")
+            self._write(root, ".claude/skills/real-skill/SKILL.md",
+                        "---\nname: real\n---\n")
+            self._write(root, "app.py", "def f():\n    pass\n")
+
+            report = detect(root)
+
+        skill_dirs = [item["directory"] for item in report["agent_skills"]]
+        self.assertIn(os.path.join(".claude", "skills", "real-skill"), skill_dirs)
+        self.assertFalse(any("worktrees" in d for d in skill_dirs))
+        self.assertNotIn("JavaScript", report["language_file_counts"])
+        self.assertFalse(report["has_tests_dir"])
+        self.assertEqual(report["test_file_count_seen"], 0)
+        self.assertFalse(any("worktrees" in s for s in report["specs"]))
+        self.assertEqual(report["npm_scripts"], [])
+
+    def test_worktrees_outside_claude_is_still_scanned(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self._write(root, "worktrees/copy/app.py", "def f():\n    pass\n")
+            self._write(root, "src/worktrees/copy/helper.py",
+                        "def g():\n    pass\n")
+
+            report = detect(root)
+
+        self.assertEqual(report["language_file_counts"].get("Python"), 2)
+
+    def test_skips_graphify_out(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self._write(root, "graphify-out/generated.py", "def f():\n    pass\n")
+            self._write(root, "app.py", "def f():\n    pass\n")
+
+            report = detect(root)
+
+        self.assertEqual(report["language_file_counts"].get("Python"), 1)
+
+    def test_skips_test_baselines(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self._write(root, "test-baselines/old/test_sample.py",
+                        "def test_old():\n    pass\n")
+            self._write(root, "app.py", "def f():\n    pass\n")
+
+            report = detect(root)
+
+        self.assertEqual(report["language_file_counts"].get("Python"), 1)
+        self.assertEqual(report["test_file_count_seen"], 0)
+
+    def test_skips_logs_only_at_the_project_root(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self._write(root, "logs/runner.py", "def f():\n    pass\n")
+            self._write(root, "src/logs/helper.py", "def g():\n    pass\n")
+
+            report = detect(root)
+
+        # Top-level logs/ is output; a nested logs package is real source.
+        self.assertEqual(report["language_file_counts"].get("Python"), 1)
+
+    def test_data_directory_is_still_scanned(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self._write(root, "data/loader.py", "def f():\n    pass\n")
+            self._write(root, "pkg/data/loader.py", "def g():\n    pass\n")
+
+            report = detect(root)
+
+        # `data` is a common source/package name, so it is deliberately not skipped.
+        self.assertEqual(report["language_file_counts"].get("Python"), 2)
 
 
 if __name__ == "__main__":

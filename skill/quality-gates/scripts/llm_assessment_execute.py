@@ -42,6 +42,7 @@ try:
         parse_exclude_patterns,
         serialize_input_package,
         validate_result,
+        with_trusted_deterministic_review,
     )
 except ImportError:  # allow `python scripts/llm_assessment_execute.py` direct use
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -53,6 +54,7 @@ except ImportError:  # allow `python scripts/llm_assessment_execute.py` direct u
         parse_exclude_patterns,
         serialize_input_package,
         validate_result,
+        with_trusted_deterministic_review,
     )
 
 CONFIG_PREFIX = "QUALITY_GATES_LLM_"
@@ -535,15 +537,27 @@ def _ensure_quarantine_dir(working_dir: Path) -> Path | None:
 
 def _quarantine_summaries(candidate: dict | None, deterministic_review: dict | None,
                             rule: str | None, observation_id: str | None) -> tuple:
+    """Summarize a failing candidate.
+
+    ``echo`` keeps its historical keys but follows the no-echo contract:
+    ``{"bytes": 0, "identical": None}`` means the model returned no
+    ``deterministic_review`` (the clean case); ``bytes`` is greater than zero
+    when it returned one anyway (a contract violation), and ``identical`` says
+    whether what it sent matched the locally held trusted copy.
+    """
     echo: dict | None = None
     offending: list[dict] | None = None
     preview: dict | None = None
     if not isinstance(candidate, dict):
         return echo, offending, preview
-    sent_echo = candidate.get("deterministic_review")
-    if isinstance(sent_echo, dict):
+    if "deterministic_review" in candidate:
+        sent_echo = candidate.get("deterministic_review")
+        try:
+            sent_bytes = len(json.dumps(sent_echo, sort_keys=True).encode("utf-8"))
+        except (TypeError, ValueError):
+            sent_bytes = 0
         echo = {
-            "bytes": len(json.dumps(sent_echo, sort_keys=True).encode("utf-8")),
+            "bytes": sent_bytes,
             "identical": (
                 sent_echo == deterministic_review
                 if isinstance(deterministic_review, dict)
@@ -551,7 +565,7 @@ def _quarantine_summaries(candidate: dict | None, deterministic_review: dict | N
             ),
         }
     else:
-        echo = {"bytes": 0, "identical": False}
+        echo = {"bytes": 0, "identical": None}
     try:
         offending = build_offending_items(candidate, rule or "", observation_id or "")
     except Exception:
@@ -778,7 +792,9 @@ class _AssessmentRun:
                 "failed", self.deterministic_review,
                 f"model result violated contract: {_single_line(exc)}",
             ))
-        return self.finish(repair_result)
+        return self.finish(
+            with_trusted_deterministic_review(repair_result, self.deterministic_review)
+        )
 
     def attempt_repair(self, rule: str, observation_id: str) -> tuple[dict, dict]:
         """Make exactly one repair call with fixed operator wording.
@@ -981,7 +997,9 @@ class _AssessmentRun:
                 candidate,
             )
             return self.attempt_repair(rule, observation_id)
-        return self.finish(result)
+        return self.finish(
+            with_trusted_deterministic_review(result, self.deterministic_review)
+        )
 
     def _run_attempt_loop(self):
         while self.attempts < self.max_attempts:

@@ -47,7 +47,6 @@ def _result(statement, deterministic, uncertainties=None):
         }],
         "uncertainties": list(uncertainties or []),
         "recommendations": [],
-        "deterministic_review": deterministic,
     }
 
 
@@ -145,7 +144,6 @@ class PreviewEnvelopeTests(unittest.TestCase):
                 for i in range(8)
             ],
             "uncertainties": [f"Configured timeout {i}." for i in range(8)],
-            "deterministic_review": {},
         }
         preview = build_redacted_preview(candidate, "observation_statement")
         self.assertIsNotNone(preview)
@@ -183,7 +181,6 @@ class SeamPreviewTests(unittest.TestCase):
             }],
             "uncertainties": [],
             "recommendations": [],
-            "deterministic_review": deterministic,
         }
         gateway_body = {"choices": [{"message": {"content": json.dumps(bad)}}]}
         from test_llm_assessment_execute import (

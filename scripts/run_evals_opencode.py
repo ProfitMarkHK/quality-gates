@@ -39,6 +39,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -62,6 +63,21 @@ SUITE_IDS = {
     "live": [5, 6, 7],
     "all": [0, 1, 2, 3, 4, 5, 6, 7],
 }
+
+CACHE_DEFAULT_TTL_HOURS = 168
+CACHE_META_NAME = "meta.json"
+CACHE_RUN_DIR = "run"
+
+# Config sources this runner's own environment may carry (an OpenCode harness
+# injects some of them). They are removed from eval subprocesses so an ambient
+# config cannot leak into a measured session.
+AMBIENT_OPENCODE_CONFIG_VARS = (
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CLI_CONFIG_CONTENT",
+)
+ISOLATED_AGENT = "eval-text-only"
 
 MUDDLE_TOML = """\
 # Build configuration for the muddle build tool (v0.9.2).
@@ -143,6 +159,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="skill tree to evaluate (copied per run; the live tree is never edited)",
     )
     parser.add_argument("--baseline-ref", default="", help="git ref; adds a without-change condition")
+    parser.add_argument(
+        "--baseline-cache", action="store_true",
+        help="reuse a cached baseline arm when nothing it depends on changed "
+             "(default off: full both-arm runs remain the default)",
+    )
+    parser.add_argument(
+        "--refresh-baseline", action="store_true",
+        help="re-run the baseline arm even on a cache hit, then overwrite it",
+    )
+    parser.add_argument(
+        "--baseline-cache-dir", default="",
+        help="baseline cache directory; default: a user-level cache dir outside the repo",
+    )
+    parser.add_argument(
+        "--baseline-cache-ttl-hours", type=float, default=CACHE_DEFAULT_TTL_HOURS,
+        help=f"hours before a baseline cache entry is a miss (default {CACHE_DEFAULT_TTL_HOURS})",
+    )
+    parser.add_argument(
+        "--isolated-config", action="store_true",
+        help="run eval sessions with a minimal OpenCode config: ambient MCP "
+             "servers, skills, plugins and instructions stripped (default off)",
+    )
     parser.add_argument("--out", default="", help="output dir; default: a fresh temp dir")
     parser.add_argument("--timeout", type=int, default=600, help="seconds per opencode session")
     return parser.parse_args(argv)
@@ -229,15 +267,42 @@ def opencode_command(*args: str) -> list[str]:
 
 
 def run_opencode_cli(
-    *args: str, cwd: Path, timeout: int,
+    *args: str, cwd: Path, timeout: int, env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run the OpenCode CLI with captured, UTF-8-decoded output."""
+    """Run the OpenCode CLI with captured, UTF-8-decoded output.
+
+    `env` replaces the inherited environment only when given; the default
+    keeps the current process environment.
+    """
+    extra = {} if env is None else {"env": env}
     return subprocess.run(
         opencode_command(*args),
         cwd=str(cwd), capture_output=True, text=True,
         encoding="utf-8", errors="replace",
-        stdin=subprocess.DEVNULL, timeout=timeout,
+        stdin=subprocess.DEVNULL, timeout=timeout, **extra,
     )
+
+
+def opencode_version() -> str:
+    """The installed OpenCode version, or "unknown" when it cannot be read.
+
+    Goes through the same launcher helper as every other CLI call. An
+    unknown version disables baseline caching: a cache entry must never be
+    shared across OpenCode versions.
+    """
+    try:
+        proc = run_opencode_cli("--version", cwd=REPO_ROOT, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if proc.returncode != 0 or not lines:
+        return "unknown"
+    version = lines[0]
+    if version.lower().startswith("opencode "):
+        version = version[len("opencode "):].strip()
+    if version[:1] in ("v", "V") and version[1:2].isdigit():
+        version = version[1:]
+    return version or "unknown"
 
 
 def stripped_llm_env() -> dict[str, str]:
@@ -253,6 +318,66 @@ def stripped_llm_env() -> dict[str, str]:
         for key, value in os.environ.items()
         if not key.startswith(LLM_ENV_PREFIX)
     }
+
+
+def isolated_config(role: str) -> dict:
+    """A minimal OpenCode config document for eval subprocesses.
+
+    `role` is "fixtures" (the blind skill session, which still needs file and
+    shell tools plus the skill under test) or "shim" (the assessment model
+    call, which only needs to return text). Keys follow the published config
+    schema (https://opencode.ai/config.json): `mcp.servers`, `skills`,
+    `instructions`, `plugins`, `policies` and `agents`. MCP, skill and plugin
+    use is denied by policy because a config overlay merges into the
+    operator's config rather than replacing it.
+    """
+    config: dict = {
+        "mcp": {"servers": {}},
+        "skills": [],
+        "instructions": [],
+        "plugins": [],
+        "policies": [
+            {"action": "mcp.use", "resource": "*", "effect": "deny"},
+            {"action": "skill.use", "resource": "*", "effect": "deny"},
+            {"action": "plugin.use", "resource": "*", "effect": "deny"},
+        ],
+    }
+    if role == "fixtures":
+        # The copied skill is the one under test; ambient skills stay denied.
+        config["policies"].append(
+            {"action": "skill.use", "resource": "quality-gates", "effect": "allow"}
+        )
+    elif role == "shim":
+        # Tool-less agent for the text-only model call behind the shim.
+        config["agents"] = {
+            ISOLATED_AGENT: {
+                "mode": "primary",
+                "permissions": [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                ],
+            },
+        }
+    else:
+        raise ValueError(f"unknown isolated config role: {role}")
+    return config
+
+
+def isolated_env(
+    role: str, base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Environment for an isolated eval subprocess.
+
+    Ambient OpenCode config sources are removed, then a minimal config is
+    supplied inline (`OPENCODE_CONFIG_CONTENT`), and project-level config is
+    disabled. Only this subprocess's environment changes; the operator's real
+    OpenCode config files are never touched.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for name in AMBIENT_OPENCODE_CONFIG_VARS:
+        env.pop(name, None)
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(isolated_config(role), sort_keys=True)
+    env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    return env
 
 
 def load_evals(ids: list[int]) -> list[dict]:
@@ -300,15 +425,35 @@ def build_fixtures_prompt(eval_def: dict, skill_dir: Path) -> str:
     return head + "User request: " + request + FIXTURES_PROMPT_REPORT
 
 
+def prompt_skill_path(skill_dir: Path, fixture: Path) -> Path:
+    """Path to name in a prompt, relative to the session cwd when possible.
+
+    The baseline arm's skill lives under the run's output directory, which is
+    a fresh temp dir by default. Naming it relative to the fixture keeps the
+    prompt text stable across runs, so the baseline cache key does not change
+    just because the run landed somewhere else.
+    """
+    try:
+        return Path(os.path.relpath(skill_dir, fixture))
+    except ValueError:
+        return skill_dir
+
+
 def run_opencode_session(
     model: str, cwd: Path, prompt: str, timeout: int,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, str, str]:
     """One headless session. Returns (ok, agent_text, raw_output_or_reason)."""
+    call = {"cwd": cwd, "timeout": timeout}
+    if env is not None:
+        call["env"] = env
     try:
         proc = run_opencode_cli(
             "run", "-m", model, "--auto", "--archived",
-            "--format", "json", prompt,
-            cwd=cwd, timeout=timeout,
+            # An isolated env only reaches a private server: the background
+            # service keeps the config it was started with.
+            *(["--standalone"] if env is not None else []),
+            "--format", "json", prompt, **call,
         )
     except OSError as exc:
         return False, "", f"could not launch opencode: {exc}"
@@ -549,6 +694,8 @@ class ShimHandler(BaseHTTPRequestHandler):
     model = "opencode/big-pickle"
     session_cwd = "."
     timeout = 240
+    env: dict[str, str] | None = None
+    agent: str | None = None
 
     def _json(self, code: int, body: dict) -> None:
         payload = json.dumps(body).encode("utf-8")
@@ -635,11 +782,17 @@ class ShimHandler(BaseHTTPRequestHandler):
         }
 
     def _run_model(self, prompt: str) -> tuple[str, dict | None]:
-        proc = run_opencode_cli(
-            "run", "-m", self.model, "--archived",
-            "--format", "json", prompt,
-            cwd=self.session_cwd, timeout=self.timeout,
-        )
+        args = ["run", "-m", self.model, "--archived"]
+        if self.env is not None:
+            # An isolated env only reaches a private server.
+            args += ["--standalone"]
+        if self.agent:
+            args += ["--agent", self.agent]
+        args += ["--format", "json", prompt]
+        call = {"cwd": self.session_cwd, "timeout": self.timeout}
+        if self.env is not None:
+            call["env"] = self.env
+        proc = run_opencode_cli(*args, **call)
         stdout = proc.stdout or ""
         if proc.returncode != 0:
             raise ModelCallError(
@@ -653,11 +806,16 @@ class ShimHandler(BaseHTTPRequestHandler):
         sys.stderr.write("shim: " + (fmt % args) + "\n")
 
 
-def start_shim(model: str, session_cwd: Path, timeout: int) -> ThreadingHTTPServer:
+def start_shim(
+    model: str, session_cwd: Path, timeout: int,
+    env: dict[str, str] | None = None, agent: str | None = None,
+) -> ThreadingHTTPServer:
     handler = type("BoundShimHandler", (ShimHandler,), {
         "model": model,
         "session_cwd": str(session_cwd),
         "timeout": timeout,
+        "env": env,
+        "agent": agent,
     })
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -684,25 +842,242 @@ def containment_ok(before: dict[str, int], after: dict[str, int]) -> bool:
     return before != after
 
 
+def hash_file_entries(entries: list[tuple[str, bytes]]) -> str:
+    """Order-independent content hash of (relative path, bytes) entries."""
+    digest = hashlib.sha256()
+    for relative, data in sorted(entries, key=lambda item: item[0]):
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(len(data)).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def file_tree_hash(root: Path) -> str:
+    """Content hash of every file under root, independent of listing order."""
+    entries = [
+        (path.relative_to(root).as_posix(), path.read_bytes())
+        for path in root.rglob("*")
+        if path.is_file()
+    ]
+    return hash_file_entries(entries)
+
+
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def baseline_cache_components(
+    baseline_skill_dir: Path,
+    model: str,
+    prompt: str,
+    fixture_id: int,
+    fixture_dir: Path,
+    opencode_version_string: str,
+    isolated: bool = False,
+) -> dict:
+    """Everything a cached baseline arm depends on, one entry per component.
+
+    Any change to any value changes the derived key, so a stale arm can never
+    be mistaken for a fresh one. Trees and the prompt are stored hashed to
+    keep the metadata small. The isolated-config mode is included as well: a
+    baseline measured with a different ambient tool/config load must not be
+    reused, or the token comparison would mix two measurement modes.
+    """
+    return {
+        "baseline_skill": file_tree_hash(baseline_skill_dir),
+        "model": model,
+        "prompt": text_hash(prompt),
+        "fixture_id": fixture_id,
+        "fixture": file_tree_hash(fixture_dir),
+        "opencode_version": opencode_version_string,
+        "isolated": isolated,
+    }
+
+
+def cache_key(components: dict) -> str:
+    """Stable key for a set of cache components."""
+    payload = json.dumps(components, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def short_cache_key(key: str) -> str:
+    return key[:12]
+
+
+def default_baseline_cache_dir() -> Path:
+    """A user-level cache directory outside the repository."""
+    base = os.environ.get("XDG_CACHE_HOME") or os.environ.get("LOCALAPPDATA")
+    if not base:
+        base = str(Path.home() / ".cache")
+    return Path(base) / "quality-gates-opencode-evals"
+
+
+def format_cache_timestamp(created_at: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created_at))
+
+
+def cache_entry_expired(
+    created_at: float, now: float, ttl_hours: float,
+) -> bool:
+    """True when a cache entry is older than its time to live."""
+    return now - created_at > ttl_hours * 3600
+
+
+def load_cache_entry(
+    cache_root: Path, key: str, now: float, ttl_hours: float,
+) -> dict | None:
+    """Metadata of a usable cache entry, or None for a miss.
+
+    Corrupt or partial entries (bad JSON, wrong key, missing artifacts) are
+    a miss, never an exception: a cache must not be able to crash a run.
+    """
+    entry = cache_root / key
+    try:
+        metadata = json.loads(
+            (entry / CACHE_META_NAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    if not isinstance(metadata, dict) or metadata.get("key") != key:
+        return None
+    components = metadata.get("components")
+    if not isinstance(components, dict) or cache_key(components) != key:
+        return None
+    created_at = metadata.get("created_at")
+    if (
+        not isinstance(created_at, (int, float))
+        or isinstance(created_at, bool)
+    ):
+        return None
+    if cache_entry_expired(created_at, now, ttl_hours):
+        return None
+    run_dir = entry / CACHE_RUN_DIR
+    if not run_dir.is_dir() or not any(p.is_file() for p in run_dir.rglob("*")):
+        return None
+    return metadata
+
+
+def store_cache_entry(
+    cache_root: Path, key: str, source_run_dir: Path,
+    components: dict, now: float,
+) -> Path:
+    """Atomically store a completed run: build a temp dir, then rename it."""
+    cache_root.mkdir(parents=True, exist_ok=True)
+    temp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=cache_root))
+    target = cache_root / key
+    old = cache_root / f".old-{key[:12]}-{os.getpid()}-{time.time_ns()}"
+    try:
+        shutil.copytree(source_run_dir, temp / CACHE_RUN_DIR)
+        metadata = {
+            "key": key,
+            "components": components,
+            "created_at": now,
+        }
+        (temp / CACHE_META_NAME).write_text(
+            json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8",
+        )
+        if target.exists():
+            target.rename(old)
+        temp.rename(target)
+    except Exception:
+        shutil.rmtree(temp, ignore_errors=True)
+        if old.exists() and not target.exists():
+            old.rename(target)
+        raise
+    if old.exists():
+        shutil.rmtree(old, ignore_errors=True)
+    return target
+
+
+def restore_cache_entry(cache_root: Path, key: str, run_dir: Path) -> None:
+    """Copy a cached run into the run's output directory."""
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    shutil.copytree(cache_root / key / CACHE_RUN_DIR, run_dir)
+
+
 def run_fixtures_suite(
     evals: list[dict], model: str, skill_dir: Path, out: Path, timeout: int,
     baseline_ref: str,
+    baseline_cache: bool = False,
+    baseline_cache_dir: Path | None = None,
+    refresh_baseline: bool = False,
+    baseline_cache_ttl_hours: float = CACHE_DEFAULT_TTL_HOURS,
+    isolated: bool = False,
 ) -> list[dict]:
     runs: list[dict] = []
     with_copy = copy_skill_tree(skill_dir, out / "skill-with")
-    conditions = [("with", with_copy)]
+    conditions = [("with", with_copy, False)]
     if baseline_ref:
-        conditions.append(("without", extract_baseline_skill(baseline_ref, out / "baseline")))
+        conditions.append((
+            "without", extract_baseline_skill(baseline_ref, out / "baseline"), True,
+        ))
+    cache_root = (
+        Path(baseline_cache_dir) if baseline_cache_dir
+        else default_baseline_cache_dir()
+    )
+    version = opencode_version() if (baseline_cache and baseline_ref) else "unknown"
+    if baseline_cache and baseline_ref and version == "unknown":
+        print("baseline cache: OpenCode version unavailable; not caching this run")
+    session_env = isolated_env("fixtures") if isolated else None
     for eval_def in evals:
         fixture_name = eval_def["files"][0].split("/", 1)[-1]
-        for condition, cond_skill_dir in conditions:
+        for condition, cond_skill_dir, is_baseline in conditions:
             run_dir = out / f"eval-{eval_def['id']}-{condition}"
             run_dir.mkdir(parents=True, exist_ok=True)
             fixture = extract_fixture(fixture_name, run_dir)
-            prompt = build_fixtures_prompt(eval_def, cond_skill_dir.resolve())
+            prompt_dir = cond_skill_dir.resolve()
+            if is_baseline and baseline_cache:
+                # Only with the cache: a default run keeps the prompt unchanged.
+                prompt_dir = prompt_skill_path(prompt_dir, fixture.resolve())
+            prompt = build_fixtures_prompt(eval_def, prompt_dir)
             (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+            cache_meta = None
+            key = ""
+            components = None
+            if is_baseline and baseline_cache and version != "unknown":
+                components = baseline_cache_components(
+                    cond_skill_dir, model, prompt, eval_def["id"], fixture,
+                    version, isolated=isolated,
+                )
+                key = cache_key(components)
+                if not refresh_baseline:
+                    cache_meta = load_cache_entry(
+                        cache_root, key, time.time(), baseline_cache_ttl_hours,
+                    )
+                    if cache_meta:
+                        try:
+                            restore_cache_entry(cache_root, key, run_dir)
+                        except (OSError, shutil.Error) as exc:
+                            # A partial entry is a miss, never a crash.
+                            cache_meta = None
+                            print(f"baseline cache: entry unusable ({exc}); re-running")
+                            run_dir.mkdir(parents=True, exist_ok=True)
+                            fixture = extract_fixture(fixture_name, run_dir)
+            if cache_meta:
+                runs.append({
+                    "eval": eval_def["id"],
+                    "condition": condition,
+                    "dir": run_dir,
+                    "ok": True,
+                    "tokens": transcript_tokens(run_dir / "transcript-raw.txt"),
+                    "cached": True,
+                    "cache_key": key,
+                    "cache_created_at": cache_meta["created_at"],
+                    "isolated": isolated,
+                    "expectations": eval_def["expectations"],
+                })
+                print(
+                    f"fixtures: eval-{eval_def['id']} ({condition}) "
+                    f"cached (key {short_cache_key(key)}) -> {run_dir}"
+                )
+                continue
             before = tree_signature(fixture)
-            ok, agent_text, raw = run_opencode_session(model, fixture, prompt, timeout)
+            ok, agent_text, raw = run_opencode_session(
+                model, fixture, prompt, timeout, env=session_env,
+            )
             if ok and not containment_ok(before, tree_signature(fixture)):
                 ok = False
                 raw = (
@@ -712,12 +1087,20 @@ def run_fixtures_suite(
                 )
             (run_dir / "transcript-raw.txt").write_text(raw, encoding="utf-8")
             (run_dir / "report.md").write_text(agent_text, encoding="utf-8")
+            if is_baseline and baseline_cache and ok and components is not None:
+                try:
+                    store_cache_entry(
+                        cache_root, key, run_dir, components, time.time(),
+                    )
+                except OSError as exc:
+                    print(f"baseline cache: could not store entry: {exc}")
             runs.append({
                 "eval": eval_def["id"],
                 "condition": condition,
                 "dir": run_dir,
                 "ok": ok,
                 "tokens": transcript_tokens(run_dir / "transcript-raw.txt"),
+                "isolated": isolated,
                 "expectations": eval_def["expectations"],
             })
             status = "ok" if ok else "FAILED (see transcript-raw.txt)"
@@ -727,6 +1110,7 @@ def run_fixtures_suite(
 
 def run_live_suite(
     evals: list[dict], model: str, skill_dir: Path, out: Path, timeout: int,
+    isolated: bool = False,
 ) -> list[dict]:
     runs: list[dict] = []
     server = None
@@ -741,7 +1125,13 @@ def run_live_suite(
             if server is not None:
                 server.shutdown()
                 server.server_close()
-            server = start_shim(model, session_cwd, timeout)
+            if isolated:
+                server = start_shim(
+                    model, session_cwd, timeout,
+                    env=isolated_env("shim"), agent=ISOLATED_AGENT,
+                )
+            else:
+                server = start_shim(model, session_cwd, timeout)
             endpoint = (
                 f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
             )
@@ -758,7 +1148,7 @@ def run_live_suite(
             if not det_ok:
                 runs.append({
                     "eval": eval_def["id"], "dir": run_dir, "planted": planted,
-                    "status": "detector failed",
+                    "status": "detector failed", "isolated": isolated,
                     "expectations": eval_def["expectations"],
                 })
                 print(f"live: eval-{eval_def['id']} DETECTOR FAILED -> {run_dir}")
@@ -773,6 +1163,7 @@ def run_live_suite(
                 "planted": planted,
                 "seam_exit": rc,
                 "result": parsed,
+                "isolated": isolated,
                 "quarantine": [
                     str(p)
                     for p in (config_dir / "quarantine").glob("*") if p.is_file()
@@ -807,29 +1198,64 @@ def _live_status_lines(run: dict) -> list[str]:
     return lines
 
 
-def _token_summary_lines(tokens: dict | None) -> list[str]:
+def _token_summary_lines(tokens: dict | None, cached: bool = False) -> list[str]:
     if not tokens:
         return ["- Tokens: unavailable (no step_finish usage in transcript)"]
     measured = ", ".join(
         f"{TOKEN_LABELS[field]} {tokens[field]}" for field in TOKEN_FIELDS
     )
+    if cached:
+        return [
+            "- Tokens (cached baseline; measured from the cached transcript, "
+            f"excluded from this invocation's totals): {measured}"
+        ]
     return [f"- Tokens (measured from step_finish events): {measured}"]
 
 
-def _total_token_lines(runs: list[dict]) -> list[str]:
+def _sum_token_runs(runs: list[dict]) -> dict | None:
     measured = [run["tokens"] for run in runs if run.get("tokens")]
     if not measured:
-        return []
-    totals = {
+        return None
+    return {
         field: sum(tokens[field] for tokens in measured) for field in TOKEN_FIELDS
     }
-    summed = ", ".join(
+
+
+def _format_totals(totals: dict) -> str:
+    return ", ".join(
         f"{TOKEN_LABELS[field]} {totals[field]}" for field in TOKEN_FIELDS
     )
+
+
+def _total_token_lines(runs: list[dict]) -> list[str]:
+    """Totals for sessions that actually ran in this invocation.
+
+    Cached baseline arms are shown per run but kept out of these totals so
+    a cache hit never overstates the tokens this invocation spent.
+    """
+    fresh = [run for run in runs if not run.get("cached")]
+    totals = _sum_token_runs(fresh)
+    if totals is None:
+        return []
+    measured = sum(1 for run in fresh if run.get("tokens"))
     return [
         "## Token totals",
-        f"- Sessions with step_finish usage: {len(measured)}",
-        f"- Total: {summed}",
+        f"- Sessions with step_finish usage: {measured}",
+        f"- Total: {_format_totals(totals)}",
+        "",
+    ]
+
+
+def _cached_token_lines(runs: list[dict]) -> list[str]:
+    cached = [run for run in runs if run.get("cached")]
+    totals = _sum_token_runs(cached)
+    if totals is None:
+        return []
+    measured = sum(1 for run in cached if run.get("tokens"))
+    return [
+        "## Cached baseline tokens (excluded from Token totals)",
+        f"- Cached sessions with step_finish usage: {measured}",
+        f"- Total: {_format_totals(totals)}",
         "",
     ]
 
@@ -844,8 +1270,18 @@ def write_index(out: Path, runs: list[dict]) -> Path:
             lines.append(f"- Planted file: {run['planted']}")
         if "ok" in run:
             lines.append(f"- Session: {'ok' if run['ok'] else 'FAILED — see transcript-raw.txt'}")
+        if run.get("cached"):
+            lines.append(
+                "- Baseline: cached (created "
+                f"{format_cache_timestamp(run['cache_created_at'])}, "
+                f"key {short_cache_key(run.get('cache_key', ''))})"
+            )
+        if "isolated" in run:
+            lines.append(
+                f"- Isolated config: {'yes' if run['isolated'] else 'no'}"
+            )
         if "tokens" in run:
-            lines += _token_summary_lines(run["tokens"])
+            lines += _token_summary_lines(run["tokens"], cached=bool(run.get("cached")))
         if "status" in run and "ok" not in run:
             lines.append(f"- Detector: {run['status']}")
         if "seam_exit" in run:
@@ -854,6 +1290,7 @@ def write_index(out: Path, runs: list[dict]) -> Path:
         lines += [f"  {i+1}. {text}" for i, text in enumerate(run["expectations"])]
         lines.append("")
     lines += _total_token_lines(runs)
+    lines += _cached_token_lines(runs)
     lines.append(
         "Infrastructure failures are recorded, never treated as a completed "
         "run: a session or seam that did not exit clean is marked FAILED or "
@@ -895,12 +1332,20 @@ def main(argv: list[str] | None = None) -> int:
             runs += run_fixtures_suite(
                 load_evals(fixture_ids), args.model, skill_dir, out,
                 args.timeout, args.baseline_ref,
+                baseline_cache=args.baseline_cache,
+                baseline_cache_dir=(
+                    Path(args.baseline_cache_dir) if args.baseline_cache_dir else None
+                ),
+                refresh_baseline=args.refresh_baseline,
+                baseline_cache_ttl_hours=args.baseline_cache_ttl_hours,
+                isolated=args.isolated_config,
             )
     if args.suite in ("live", "all"):
         live_ids = [i for i in ids if i in SUITE_IDS["live"]]
         if live_ids:
             runs += run_live_suite(
                 load_evals(live_ids), args.model, skill_dir, out, args.timeout,
+                isolated=args.isolated_config,
             )
     if not runs:
         raise SystemExit("error: nothing selected; check --suite and --evals")

@@ -171,6 +171,49 @@ runs. Scoring stays human: the index lists every run's output dir,
 assessment status, reasons, quarantine files, and the eval's expectations;
 read the output dirs and score them.
 
+### Baseline arm cache (opt-in)
+
+By default both arms run every time. `--baseline-cache` reuses a previously
+completed baseline (`without`) session when nothing it depends on changed. The
+cache key hashes all of:
+
+- the baseline skill tree content (path + bytes, order-independent)
+- the model id
+- the exact prompt text
+- the fixture id plus a content hash of the fixture input tree
+- the OpenCode version string from `opencode --version`
+
+Any change in any component is a miss. The isolated-config mode is part of the
+key as well, so a baseline is never reused across measurement modes. Only
+sessions that exited clean are
+stored, entries expire after `--baseline-cache-ttl-hours` (default 168), and an
+unreadable OpenCode version disables caching for that run. Entries live in a
+user-level cache directory outside the repository (override with
+`--baseline-cache-dir`) and hold the run's artifacts plus a metadata JSON with
+the key components and a created-at timestamp. Writes are atomic (a temp dir,
+then a rename); a corrupt or partial entry is a miss, never a crash.
+`--refresh-baseline` re-runs the arm and overwrites the entry.
+
+On a hit, `INDEX.md` marks the arm `baseline: cached (created <timestamp>, key
+<short hash>)`, its tokens are labelled cached, and they are excluded from this
+invocation's `Token totals` (they are totalled on a separate cached line)
+so a cache hit never overstates spend. Use full both-arm runs without the
+cache for merge and release comparisons.
+
+### Isolated eval config (opt-in)
+
+`--isolated-config` runs each eval subprocess with a minimal OpenCode
+configuration: ambient MCP servers, skills, plugins and instructions are
+stripped. The config is passed inline to that subprocess only
+(`OPENCODE_CONFIG_CONTENT`, with project config disabled); the operator's real
+OpenCode config files are never modified. Isolated subprocesses run with
+`--standalone` (a private server), because the background service keeps the
+config it was started with and ignores the inline one. Fixture sessions keep file and shell
+tools plus the skill under test; the shim's model call uses a tool-less agent.
+`INDEX.md` records whether isolated config was used so token lines stay
+comparable between runs. The effect is to be measured by comparing `INDEX.md`
+token lines with and without the flag; no savings are claimed here.
+
 ### Token accounting in INDEX.md
 
 Each fixture session's `transcript-raw.txt` is parsed for `step_finish`

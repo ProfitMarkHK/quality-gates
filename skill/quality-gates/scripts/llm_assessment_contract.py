@@ -28,7 +28,6 @@ RESULT_FIELDS = {
     "uncertainties",
     "recommendations",
     "failure_reason",
-    "deterministic_review",
 }
 OBSERVATION_FIELDS = {"id", "statement", "source_references"}
 REFERENCE_FIELDS = {"material_id", "path", "locator"}
@@ -65,8 +64,9 @@ ASSESSMENT_CONTRACT = (
     'and "path" naming a supplied material); "uncertainties" (a list of strings); '
     '"recommendations" (a list of objects each with only "id", "text", and '
     '"related_observation_ids", where each text is exactly "Can the project owner '
-    'validate observation <id>?" for one observed id); and "deterministic_review" '
-    "(an exact copy of the supplied deterministic review). "
+    'validate observation <id>?" for one observed id). '
+    'Do not return "deterministic_review": the caller injects the trusted '
+    "deterministic review itself. "
     "Include no other fields at any level. Return only the JSON object itself: "
     "no markdown fencing, no commentary, no other text. "
     "Report only technology that is both absent from the deterministic review "
@@ -829,9 +829,15 @@ def _failed_result(deterministic_review: dict, reason: str) -> dict:
     }
 
 
-def _validate_result_head(result: dict, deterministic_review: dict) -> str:
+def _validate_result_head(result: dict) -> str:
     if not isinstance(result, dict):
         _error("result must be an object", rule="result_shape")
+    if "deterministic_review" in result:
+        _error(
+            "deterministic_review must not be returned; the trusted copy is "
+            "injected locally",
+            rule="deterministic_review",
+        )
     unknown_result_fields = set(result) - RESULT_FIELDS
     if unknown_result_fields:
         _error(
@@ -842,13 +848,6 @@ def _validate_result_head(result: dict, deterministic_review: dict) -> str:
     status = result.get("status")
     if not isinstance(status, str) or status not in ASSESSMENT_STATUS:
         _error(f"status must be one of {sorted(ASSESSMENT_STATUS)}", rule="status")
-
-    expected_review = copy.deepcopy(deterministic_review)
-    if result.get("deterministic_review") != expected_review:
-        _error(
-            "deterministic_review must exactly match the deterministic review",
-            rule="deterministic_review",
-        )
     return status
 
 
@@ -994,13 +993,31 @@ def validate_result(
     deterministic_review: dict,
     material_ids: set[str],
 ) -> dict:
-    """Validate and return an advisory result without changing its values."""
-    status = _validate_result_head(result, deterministic_review)
+    """Validate and return an advisory result without changing its values.
+
+    ``deterministic_review`` is the locally held trusted evidence. The model
+    must not return it; any response carrying it is rejected. Callers attach
+    the trusted copy to the final result with ``with_trusted_deterministic_review``
+    after validation.
+    """
+    status = _validate_result_head(result)
     observation_ids = _validate_observations(result, material_ids)
     _validate_recommendations(result, observation_ids)
     _validate_result_tail(result, status)
 
     return result
+
+
+def with_trusted_deterministic_review(result: dict, deterministic_review: dict) -> dict:
+    """Return a copy of a validated result carrying the trusted review.
+
+    The copy always comes from locally held deterministic evidence, never from
+    model output: ``validate_result`` rejects any model-supplied
+    ``deterministic_review`` before this runs.
+    """
+    merged = copy.deepcopy(result)
+    merged["deterministic_review"] = copy.deepcopy(deterministic_review)
+    return merged
 
 
 def main() -> int:
@@ -1035,6 +1052,7 @@ def main() -> int:
                 result = json.load(stream)
             material_ids = {item["material_id"] for item in package["materials"]}
             result = validate_result(result, deterministic_review, material_ids)
+            result = with_trusted_deterministic_review(result, deterministic_review)
         except (AssessmentContractError, OSError, TypeError, ValueError) as exc:
             result = _failed_result(deterministic_review, str(exc))
         print(json.dumps(result, indent=2))

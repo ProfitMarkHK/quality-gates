@@ -41,7 +41,6 @@ def _completed_candidate(deterministic):
             "text": "Can the project owner validate observation unknown-framework?",
             "related_observation_ids": ["unknown-framework"],
         }],
-        "deterministic_review": deterministic,
     }
 
 
@@ -256,7 +255,7 @@ class ExecuteAssessmentTests(unittest.TestCase):
         import tempfile
 
         deterministic = {"gate_states": {"1": "applies"}}
-        bad = {"status": "completed", "observations": "not-a-list", "deterministic_review": deterministic}
+        bad = {"status": "completed", "observations": "not-a-list"}
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
                 FakeGateway(_success_behaviors(bad)) as gateway:
             config = _base_config(gateway.url)
@@ -269,6 +268,55 @@ class ExecuteAssessmentTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(metadata["violation_rule"], "observations_shape")
         self.assertEqual(metadata["violation_observation_id"], "")
+
+    def test_model_supplied_deterministic_review_is_rejected_and_quarantined(self):
+        # The model must not echo the deterministic review; sending it is a
+        # contract violation even when the content matches.
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        echoed = dict(
+            _completed_candidate(deterministic),
+            deterministic_review=deterministic,
+        )
+        behaviors = _success_behaviors(echoed) + _success_behaviors(echoed)
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
+                FakeGateway(behaviors) as gateway:
+            config = _base_config(gateway.url)
+            package, material_ids = _package(tmpdir, deterministic)
+            result, metadata = execute_assessment(
+                package, deterministic, material_ids, config,
+                auth_headers={}, _counter=FAST_COUNTER,
+                _working_dir=Path(workdir),
+            )
+            quarantine = sorted((Path(workdir) / "quarantine").glob("qg-quarantine-*.json"))
+            envelopes = [json.loads(path.read_text(encoding="utf-8")) for path in quarantine]
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["deterministic_review"], deterministic)
+        self.assertEqual(metadata["violation_rule"], "deterministic_review")
+        self.assertEqual(len(envelopes), 2)
+        self.assertGreater(envelopes[0]["echo"]["bytes"], 0)
+        self.assertTrue(envelopes[0]["echo"]["identical"])
+        self.assertEqual(envelopes[0]["violation"]["rule"], "deterministic_review")
+
+    def test_success_result_carries_trusted_review_not_a_model_copy(self):
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        candidate = _completed_candidate(deterministic)
+        with tempfile.TemporaryDirectory() as tmpdir, FakeGateway(
+            _success_behaviors(candidate)
+        ) as gateway:
+            config = _base_config(gateway.url)
+            package, material_ids = _package(tmpdir, deterministic)
+            result, _ = execute_assessment(
+                package, deterministic, material_ids, config,
+                auth_headers={}, _counter=FAST_COUNTER,
+            )
+            sent = json.loads(gateway.requests[0]["body"].decode())
+        self.assertNotIn("deterministic_review", candidate)
+        self.assertEqual(result["deterministic_review"], deterministic)
+        self.assertIn("Do not return", sent["messages"][0]["content"])
 
     def test_contract_invalid_model_output_is_failed(self):
         import tempfile
@@ -614,7 +662,6 @@ class ExecuteAssessmentTests(unittest.TestCase):
                 "text": "Can the project owner validate observation instruction-text?",
                 "related_observation_ids": ["instruction-text"],
             }],
-            "deterministic_review": deterministic,
         }
         with tempfile.TemporaryDirectory() as tmpdir, FakeGateway(_success_behaviors(candidate)) as gateway:
             root = Path(tmpdir)
@@ -1157,7 +1204,7 @@ class ViolationMetadataTests(unittest.TestCase):
         import tempfile
 
         deterministic = {"gate_states": {"1": "applies"}}
-        bad = {"status": "completed", "observations": "not-a-list", "deterministic_review": deterministic}
+        bad = {"status": "completed", "observations": "not-a-list"}
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
                 FakeGateway(_success_behaviors(bad)) as gateway:
             config = _base_config(gateway.url)
@@ -1400,7 +1447,7 @@ class RepairRetryTests(unittest.TestCase):
 
         deterministic = {"gate_states": {"1": "applies"}}
         clean = _completed_candidate(deterministic)
-        bad = {"status": "completed", "observations": "not-a-list", "deterministic_review": deterministic}
+        bad = {"status": "completed", "observations": "not-a-list"}
         behaviors = _success_behaviors(bad) + _success_behaviors(clean)
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
                 FakeGateway(behaviors) as gateway:
