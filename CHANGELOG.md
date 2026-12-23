@@ -6,6 +6,45 @@ tagged release. See `docs/deployment-readiness.md`.
 
 ## Unreleased
 
+### Reduce token spend in the eval harness and assessment seam
+
+Measured against the OpenCode harness and the optional advisory assessment,
+with the deterministic review remaining authoritative:
+
+- `scripts/run_evals_opencode.py` now sums real `step_finish` token usage from
+  fixture transcripts into `INDEX.md`, reports measured shim usage per live
+  eval, and flags the bytes/4 fallback with `usage_estimated`. The shim returns
+  401/402 for auth/quota failures instead of 500, so the seam does not retry
+  them as transient errors.
+- `llm_assessment_execute.py` accepts `MAX_RETRIES=0`, stops sending requests
+  once the deadline is spent, and never retries 401/402/403 or quota-exhausted
+  429/5xx bodies. `llm_assessment_contract.py` records Windows junctions as
+  unreadable `reparse` entries instead of following them, and represents binary
+  material as metadata-only placeholders rather than base64. `.env.example`
+  adds `payments/`, `config/staffHurdle.json` and `**/*.xls` to the example
+  exclusion set.
+- The advisory contract no longer asks the model to echo `deterministic_review`.
+  Callers inject the trusted copy locally after validation; quarantine records
+  `{"bytes": 0, "identical": null}` for a clean response with no echo. The
+  contract and repair wording also tell the model to describe instruction-like
+  material without restating it and name the banned words; the validator and
+  denylist are unchanged.
+- `SKILL.md` Phase 1.5 reads `references/llm-assessment.md` only when an
+  assessment is configured, and skips building the input package when it is
+  disabled.
+- The eval runner adds opt-in `--isolated-config` (minimal standalone OpenCode
+  config with fixture and tool-less `eval-text-only` shim roles) and opt-in
+  `--baseline-cache` (168-hour TTL, `--refresh-baseline`, cache key includes
+  skill tree, model, prompt, fixture, OpenCode version and isolated-config
+  mode). Cached sessions are labelled in `INDEX.md` and excluded from token
+  totals.
+- `detect_project.py` skips `.claude/worktrees` by path, `graphify-out` and
+  `test-baselines` by name, and root-level `logs`. It does not skip `.claude`
+  (Gate 12 needs `.claude/skills`) or `data` (a common source package name).
+
+On Windows the unit suite keeps its pre-existing environment-dependent
+failures; the 224 tests in this branch add no new failures against `1ec0a3a`.
+
 ### Launch the OpenCode CLI from the eval runner on Windows
 
 `scripts/run_evals_opencode.py` no longer assumes it can spawn an

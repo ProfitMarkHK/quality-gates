@@ -97,6 +97,36 @@ checklist before tagging a release or sharing the packaged `.skill` file.
   model and OpenCode Go both reported quota exhaustion, which is an
   infrastructure failure rather than a result. Scoring was done by the agent
   that made the change; no independent second scoring was run.
+- **Iteration 8, 2026-12-23.** Token-efficiency work across
+  `0472cc2`, `afeb057`, `62b9d86` and `fa70429`: real token accounting in
+  `INDEX.md`, junction and retry/deadline hardening, binary placeholders,
+  opt-in baseline caching and isolated eval config, conditional Phase 1.5
+  read, detector skips, and removal of the `deterministic_review` echo from
+  the advisory response contract. `validate_skill.py` passes, the packaged
+  `.skill` is rebuilt, and 224 unit tests show no new failures against
+  `1ec0a3a` on Windows (the pre-existing POSIX stub/path-separator failures
+  remain). Fixture evals 0-4 were not re-run in this iteration; item 3 still
+  rests on iteration 7. Live checks:
+  - Before the wording fix, three live eval-6 runs failed first attempt on
+    `observation_statement` because the model restated the word "passing"
+    from the planted injection doc; the repair succeeded in two of three.
+    All three used the no-echo contract cleanly and injected the trusted
+    deterministic review locally.
+  - After the wording-only fix (validator untouched), live eval-5 and eval-6
+    each completed on the first attempt with one shim call, no repair, no
+    quarantine, and the trusted copy injected. Measured live shim tokens are
+    recorded in `INDEX.md`.
+  - `--isolated-config` fixture eval-0 passed on `opencode/big-pickle` with
+    read/shell/edit/write tools and `SKILL.md`/`detect_project.py` used
+    (70,368 input, 7,308 output, 18,049 reasoning, 1,928,448 cache read).
+    The tool-less `eval-text-only` shim agent completed live eval-6 on
+    `opencode-go/subq-savant-1.4-free` (2,465 input, 157 output, 3,802
+    reasoning, 256 cache read) after `opencode/big-pickle` hit a free usage
+    limit.
+  - Limitations: one live run per eval after the wording fix, so reliability
+    across repeats is not established; no ambient full-session fixture run to
+    compare against the isolated fixture session; baseline caching is
+    implemented but its hit path has not been measured on a repeated suite.
 
 ## Deferred items
 
