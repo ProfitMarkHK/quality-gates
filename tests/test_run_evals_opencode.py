@@ -107,6 +107,66 @@ class AgentTextExtractionTests(unittest.TestCase):
         self.assertEqual(self.mod.extract_agent_text(stdout), "ok")
 
 
+STEP_FINISH = (
+    '{"type":"step_finish","timestamp":1797232682015,"sessionID":"ses_x",'
+    '"part":{"id":"prt_x","messageID":"msg_x","type":"step-finish",'
+    '"reason":"stop","cost":0,"tokens":{"input":17636,"output":20,'
+    '"reasoning":0,"cache":{"read":640,"write":0}}}}'
+)
+
+
+class SessionTokenParsingTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_sums_real_step_finish_events(self):
+        lines = [
+            '{"type":"step_start","part":{}}',
+            '{"type":"text","part":{"text":"hello"}}',
+            STEP_FINISH,
+            '{"type":"step_finish","part":{"tokens":{"input":100,"output":5,'
+            '"reasoning":2,"cache":{"read":30,"write":3}}}}',
+        ]
+        tokens = self.mod.parse_session_tokens("\n".join(lines))
+        self.assertEqual(tokens["input"], 17736)
+        self.assertEqual(tokens["output"], 25)
+        self.assertEqual(tokens["reasoning"], 2)
+        self.assertEqual(tokens["cache_read"], 670)
+        self.assertEqual(tokens["cache_write"], 3)
+        self.assertEqual(tokens["steps"], 2)
+
+    def test_tolerates_malformed_lines_and_missing_fields(self):
+        lines = [
+            "not json at all",
+            "[1, 2]",
+            "null",
+            '{"type":"step_finish","part":{"tokens":{"input":7}}}',
+            '{"type":"step_finish","part":{}}',
+            '{"type":"step_finish"}',
+        ]
+        tokens = self.mod.parse_session_tokens("\n".join(lines))
+        self.assertEqual(tokens["input"], 7)
+        self.assertEqual(tokens["output"], 0)
+        self.assertEqual(tokens["reasoning"], 0)
+        self.assertEqual(tokens["cache_read"], 0)
+        self.assertEqual(tokens["cache_write"], 0)
+        self.assertEqual(tokens["steps"], 1)
+
+    def test_no_step_finish_usage_is_unavailable_not_zero(self):
+        self.assertIsNone(self.mod.parse_session_tokens(""))
+        self.assertIsNone(self.mod.parse_session_tokens(
+            '{"type":"text","part":{"text":"only text"}}'))
+        self.assertIsNone(self.mod.parse_session_tokens(
+            '{"type":"step_finish","part":{"tokens":"nope"}}'))
+
+    def test_missing_transcript_file_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "transcript-raw.txt"
+            self.assertIsNone(self.mod.transcript_tokens(transcript))
+            transcript.write_text(STEP_FINISH, encoding="utf-8")
+            self.assertEqual(self.mod.transcript_tokens(transcript)["input"], 17636)
+
+
 class EnvIsolationTests(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
@@ -304,6 +364,81 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(parsed["input_tokens"], 4)
 
 
+class ShimUsageTests(unittest.TestCase):
+    """Real step_finish usage, the labelled fallback, and failure statuses."""
+
+    def setUp(self):
+        self.mod = load_module()
+
+    def _proc(self, stdout="", stderr="", returncode=0):
+        return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def _post(self, proc):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "sessions"
+            session_dir.mkdir()
+            server = self.mod.start_shim("m", session_dir, 30)
+            try:
+                port = server.server_address[1]
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps({"model": "m", "messages": [
+                        {"role": "user", "content": "hi"}]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with mock.patch.object(self.mod, "run_opencode_cli",
+                                       return_value=proc):
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            return response.status, json.loads(response.read())
+                    except urllib.error.HTTPError as response:
+                        return response.code, json.loads(response.read())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_chat_completion_reports_step_finish_usage(self):
+        stdout = "\n".join([
+            '{"type":"text","part":{"text":"PONG"}}',
+            '{"type":"step_finish","part":{"tokens":{"input":100,"output":5,'
+            '"reasoning":2,"cache":{"read":30,"write":3}}}}',
+        ])
+        status, body = self._post(self._proc(stdout=stdout))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "PONG")
+        self.assertEqual(body["usage"], {
+            "prompt_tokens": 133,
+            "completion_tokens": 7,
+            "total_tokens": 140,
+        })
+
+    def test_chat_completion_labels_the_estimate_when_usage_is_absent(self):
+        status, body = self._post(self._proc(
+            stdout='{"type":"text","part":{"text":"PONG"}}'))
+        self.assertEqual(status, 200)
+        usage = body["usage"]
+        self.assertTrue(usage["usage_estimated"])
+        self.assertIn("prompt_tokens", usage)
+        self.assertIn("completion_tokens", usage)
+        self.assertIn("total_tokens", usage)
+
+    def test_quota_failure_is_402_not_a_retryable_500(self):
+        status, body = self._post(self._proc(
+            stderr="error: insufficient credits on this account", returncode=1))
+        self.assertEqual(status, 402)
+        self.assertIn("insufficient credits", body["error"]["message"])
+
+    def test_auth_failure_is_401(self):
+        status, _ = self._post(self._proc(
+            stderr="Error: invalid api key", returncode=1))
+        self.assertEqual(status, 401)
+
+    def test_other_failures_stay_500(self):
+        status, _ = self._post(self._proc(
+            stderr="connection reset by peer", returncode=1))
+        self.assertEqual(status, 500)
+
+
 class LiveSuiteShimBindingTests(unittest.TestCase):
     """Pins the per-eval session directory: one shim per eval, in its own dir.
 
@@ -406,6 +541,41 @@ class IndexWritingTests(unittest.TestCase):
             index = self.mod.write_index(Path(tmp), runs)
             text = index.read_text(encoding="utf-8")
         self.assertIn("Seam exit: 2 (result did not parse)", text)
+
+    def test_index_reports_measured_tokens_and_totals(self):
+        runs = [{
+            "eval": 0, "condition": "with", "dir": Path("/tmp/run0"),
+            "ok": True,
+            "tokens": {"input": 100, "output": 10, "reasoning": 1,
+                       "cache_read": 20, "cache_write": 2, "steps": 1},
+            "expectations": ["Something."],
+        }, {
+            "eval": 1, "condition": "with", "dir": Path("/tmp/run1"),
+            "ok": True,
+            "tokens": {"input": 5, "output": 4, "reasoning": 0,
+                       "cache_read": 0, "cache_write": 0, "steps": 1},
+            "expectations": ["Something."],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            index = self.mod.write_index(Path(tmp), runs)
+            text = index.read_text(encoding="utf-8")
+        self.assertIn(
+            "Tokens (measured from step_finish events): input 100, output 10, "
+            "reasoning 1, cache read 20, cache write 2", text)
+        self.assertIn("Sessions with step_finish usage: 2", text)
+        self.assertIn("Total: input 105, output 14, reasoning 1, "
+                      "cache read 20, cache write 2", text)
+
+    def test_index_marks_unavailable_tokens_and_skips_them_in_totals(self):
+        runs = [{
+            "eval": 2, "condition": "with", "dir": Path("/tmp/run2"),
+            "ok": True, "tokens": None, "expectations": ["Something."],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            index = self.mod.write_index(Path(tmp), runs)
+            text = index.read_text(encoding="utf-8")
+        self.assertIn("Tokens: unavailable", text)
+        self.assertNotIn("## Token totals", text)
 
 
 class PreflightTests(unittest.TestCase):
@@ -576,6 +746,25 @@ class InfraFailureDetectionTests(unittest.TestCase):
             {"seam_exit": 0, "result": {"result": {"status": "failed"}},
              "expectations": []},
         ]))
+
+
+class FailureClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_quota_and_billing_exhaustion_is_402(self):
+        for text in ("Insufficient credits", "quota exceeded",
+                     "billing error: payment required"):
+            self.assertEqual(self.mod.classify_opencode_failure(text), 402, text)
+
+    def test_authentication_problems_are_401(self):
+        for text in ("401 Unauthorized", "invalid api key",
+                     "authentication failed", "permission denied"):
+            self.assertEqual(self.mod.classify_opencode_failure(text), 401, text)
+
+    def test_everything_else_stays_500(self):
+        for text in ("", "connection reset", "rate limit exceeded", "boom"):
+            self.assertEqual(self.mod.classify_opencode_failure(text), 500, text)
 
 
 class SessionFailureTests(unittest.TestCase):

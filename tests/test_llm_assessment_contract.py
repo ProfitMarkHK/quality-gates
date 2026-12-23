@@ -125,8 +125,15 @@ class LlmAssessmentContractTests(unittest.TestCase):
             set(materials),
             expected_paths,
         )
-        self.assertEqual(materials["image.bin"]["kind"], "binary")
-        self.assertEqual(materials["utf8-binary.bin"]["kind"], "binary")
+        for name in ("image.bin", "utf8-binary.bin"):
+            binary = materials[name]
+            self.assertEqual(binary["kind"], "binary")
+            self.assertEqual(binary["encoding"], "binary-omitted")
+            self.assertNotIn("content", binary)
+            self.assertGreater(binary["size_bytes"], 0)
+            self.assertTrue(binary["readable"])
+        # No base64 payload survives in the serialized package.
+        self.assertNotIn("AP8=", serialized)
         if linked_dir is not None:
             self.assertEqual(materials["linked-dir"]["kind"], "symlink")
             self.assertFalse(materials["linked-dir"]["readable"])
@@ -673,6 +680,69 @@ class LlmAssessmentContractTests(unittest.TestCase):
         }
         self.assertEqual(real_collapsed, real_expanded_minus_pruned)
         self.assertEqual(real_collapsed, {"keep.py"})
+
+    def test_link_like_detection_ignores_regular_entries(self):
+        from llm_assessment_contract import _is_link_like
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "plain.txt").write_text("x", encoding="utf-8")
+            self.assertFalse(_is_link_like(root))
+            self.assertFalse(_is_link_like(root / "plain.txt"))
+
+    def test_walker_records_reparse_point_without_descending(self):
+        # Platform-independent: the detection helper is mocked, so the walker
+        # contract (record, prune, never recurse) is tested everywhere.
+        from unittest import mock
+
+        import llm_assessment_contract as contract
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "sub").mkdir()
+            (root / "sub" / "nested.txt").write_text("nested", encoding="utf-8")
+            dirnames = ["sub"]
+            materials = []
+            with mock.patch.object(contract, "_is_link_like", return_value=True):
+                contract._record_subdir(str(root), "sub", dirnames, root, [], materials)
+        self.assertEqual(dirnames, [])
+        self.assertEqual(len(materials), 1)
+        self.assertEqual(materials[0]["material_id"], "sub")
+        self.assertFalse(materials[0]["readable"])
+        self.assertNotEqual(materials[0]["kind"], "text")
+
+    @unittest.skipUnless(sys.platform == "win32", "junction creation is Windows-only")
+    def test_windows_junction_is_recorded_not_followed(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "keep.py").write_text("print('ok')\n", encoding="utf-8")
+            target = root / "real-dir"
+            target.mkdir()
+            (target / "nested.txt").write_text("nested", encoding="utf-8")
+            link = root / "junction-dir"
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                check=False, capture_output=True, text=True,
+            )
+            if completed.returncode != 0 or not link.exists():
+                self.skipTest(
+                    f"junction creation failed: {completed.stderr or completed.stdout}"
+                )
+            try:
+                package = build_input_package(root, {"languages": ["Python"]})
+            finally:
+                try:
+                    os.rmdir(link)
+                except OSError:
+                    pass
+        materials = {item["material_id"]: item for item in package["materials"]}
+        self.assertIn("junction-dir", materials)
+        self.assertFalse(materials["junction-dir"]["readable"])
+        self.assertEqual(materials["junction-dir"]["kind"], "reparse")
+        self.assertNotIn("junction-dir/nested.txt", materials)
+        self.assertIn("real-dir/nested.txt", materials)
 
 
 class AdvisoryTextSofteningTests(unittest.TestCase):

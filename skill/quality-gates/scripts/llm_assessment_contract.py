@@ -10,12 +10,12 @@ advisory result.
 
 from __future__ import annotations
 
-import base64
 import copy
 import fnmatch
 import json
 import os
 import re
+import stat
 import sys
 import unicodedata
 from pathlib import Path
@@ -338,15 +338,42 @@ def _collapse_pattern_for_dir(dir_rel: str, patterns: list[str]) -> str | None:
     return None
 
 
+def _is_link_like(path: Path) -> bool:
+    """True for symlinks and Windows reparse points such as directory junctions.
+
+    ``Path.is_symlink`` does not detect junctions, and ``os.walk`` descends into
+    them, so the walker must treat every reparse point as unreadable material.
+    """
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    if os.name != "nt":
+        return False
+    try:
+        attributes = os.lstat(path).st_file_attributes
+    except (AttributeError, OSError):
+        return False
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
 def _material_record(path: Path, root: Path) -> dict:
     relative = path.relative_to(root).as_posix()
     record = {"material_id": relative, "path": relative}
 
-    if path.is_symlink():
+    if _is_link_like(path):
+        is_symlink = path.is_symlink()
         record.update({
-            "kind": "symlink",
+            "kind": "symlink" if is_symlink else "reparse",
             "readable": False,
-            "reason": "symlink contents are not followed",
+            "reason": (
+                "symlink contents are not followed" if is_symlink
+                else "reparse point contents are not followed"
+            ),
         })
         return record
 
@@ -377,11 +404,12 @@ def _material_record(path: Path, root: Path) -> dict:
             text = None
 
     if text is None:
+        # Metadata-only placeholder: binary bytes never reach the model.
         record.update({
             "kind": "binary",
             "readable": True,
-            "encoding": "base64",
-            "content": base64.b64encode(raw).decode("ascii"),
+            "encoding": "binary-omitted",
+            "size_bytes": len(raw),
         })
     else:
         record.update({"kind": "text", "readable": True, "content": text})
@@ -402,7 +430,7 @@ def _unreadable_record(path: Path, root: Path, error: OSError) -> dict:
 def _record_subdir(dirpath: str, dirname: str, dirnames: list, root: Path,
                    patterns: list, materials: list) -> None:
     path = Path(dirpath) / dirname
-    if path.is_symlink():
+    if _is_link_like(path):
         relative = path.relative_to(root).as_posix()
         if _is_excluded(relative, patterns):
             materials.append(_excluded_record(path, root))

@@ -348,6 +348,77 @@ def extract_agent_text(stdout: str) -> str:
     return "\n".join(texts)
 
 
+TOKEN_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write")
+TOKEN_LABELS = {
+    "input": "input",
+    "output": "output",
+    "reasoning": "reasoning",
+    "cache_read": "cache read",
+    "cache_write": "cache write",
+}
+
+
+def _token_count(obj: dict, key: str) -> int:
+    """An integer field, or 0 when it is absent or malformed."""
+    value = obj.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _step_finish_tokens(obj: dict) -> dict | None:
+    """Token totals of one step_finish event, or None for any other line."""
+    if obj.get("type") != "step_finish":
+        return None
+    part = obj.get("part")
+    tokens = part.get("tokens") if isinstance(part, dict) else None
+    if not isinstance(tokens, dict):
+        return None
+    cache = tokens.get("cache")
+    cache = cache if isinstance(cache, dict) else {}
+    return {
+        "input": _token_count(tokens, "input"),
+        "output": _token_count(tokens, "output"),
+        "reasoning": _token_count(tokens, "reasoning"),
+        "cache_read": _token_count(cache, "read"),
+        "cache_write": _token_count(cache, "write"),
+    }
+
+
+def parse_session_tokens(text: str) -> dict | None:
+    """Sum real usage over an `opencode run --format json` transcript.
+
+    Returns None when no step_finish event carries a tokens object, so an
+    absent measurement is reported as unavailable instead of as zero.
+    """
+    totals = {field: 0 for field in TOKEN_FIELDS}
+    steps = 0
+    for line in (text or "").splitlines():
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        step = _step_finish_tokens(obj)
+        if step is None:
+            continue
+        steps += 1
+        for field in TOKEN_FIELDS:
+            totals[field] += step[field]
+    if not steps:
+        return None
+    totals["steps"] = steps
+    return totals
+
+
+def transcript_tokens(path: Path) -> dict | None:
+    """Token totals from a saved transcript, or None when it is unreadable."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return parse_session_tokens(text)
+
+
 def extract_baseline_skill(ref: str, dest: Path) -> Path:
     """git archive the skill at ref into dest; return the skill dir.
 
@@ -430,6 +501,38 @@ def parse_result(text: str) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+QUOTA_MARKERS = (
+    "quota", "billing", "credit", "insufficient funds", "payment required",
+)
+AUTH_MARKERS = (
+    "unauthorized", "authentication", "authorization", "invalid api key",
+    "invalid_api_key", "api key", "forbidden", "permission denied",
+    "not logged in", "login required",
+)
+
+
+def classify_opencode_failure(text: str) -> int:
+    """HTTP status for a failed model call: 402 quota, 401 auth, else 500.
+
+    The caller retries 429/500/502/503/504 as transient, so a quota or auth
+    failure must not be reported as 500 or a second full session is launched.
+    """
+    lowered = (text or "").lower()
+    if any(marker in lowered for marker in QUOTA_MARKERS):
+        return 402
+    if any(marker in lowered for marker in AUTH_MARKERS):
+        return 401
+    return 500
+
+
+class ModelCallError(RuntimeError):
+    """A model subprocess failure together with the HTTP status it maps to."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class ShimHandler(BaseHTTPRequestHandler):
     """OpenAI-compatible adapter over an OpenCode CLI model. Local only.
 
@@ -483,11 +586,9 @@ class ShimHandler(BaseHTTPRequestHandler):
             prompt = "\n\n".join(
                 str(m.get("content", "")) for m in messages if m.get("content")
             )
-            text = self._run_model(prompt)
+            text, tokens = self._run_model(prompt)
             if not text:
                 raise RuntimeError("model produced no text")
-            usage_in = max(1, len(prompt.encode("utf-8")) // 4)
-            usage_out = max(1, len(text.encode("utf-8")) // 4)
             self._json(200, {
                 "id": "chatcmpl-local-shim",
                 "object": "chat.completion",
@@ -498,29 +599,55 @@ class ShimHandler(BaseHTTPRequestHandler):
                     "message": {"role": "assistant", "content": text},
                     "finish_reason": "stop",
                 }],
-                "usage": {
-                    "prompt_tokens": usage_in,
-                    "completion_tokens": usage_out,
-                    "total_tokens": usage_in + usage_out,
-                },
+                "usage": self._usage(tokens, prompt, text),
             })
         except subprocess.TimeoutExpired:
             self._json(500, {"error": {"message": "model subprocess timeout"}})
+        except ModelCallError as exc:
+            self._json(exc.status, {"error": {"message": f"shim error: {exc}"}})
         except Exception as exc:
             self._json(500, {"error": {"message": f"shim error: {exc}"}})
 
-    def _run_model(self, prompt: str) -> str:
+    @staticmethod
+    def _usage(tokens: dict | None, prompt: str, text: str) -> dict:
+        """OpenAI usage from real step_finish totals, else a labelled estimate.
+
+        Cached input is folded into prompt tokens and reasoning into
+        completion tokens, so total_tokens stays prompt + completion.
+        """
+        if tokens:
+            prompt_tokens = (
+                tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
+            )
+            completion_tokens = tokens["output"] + tokens["reasoning"]
+            return {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
+        usage_in = max(1, len(prompt.encode("utf-8")) // 4)
+        usage_out = max(1, len(text.encode("utf-8")) // 4)
+        return {
+            "prompt_tokens": usage_in,
+            "completion_tokens": usage_out,
+            "total_tokens": usage_in + usage_out,
+            "usage_estimated": True,
+        }
+
+    def _run_model(self, prompt: str) -> tuple[str, dict | None]:
         proc = run_opencode_cli(
             "run", "-m", self.model, "--archived",
             "--format", "json", prompt,
             cwd=self.session_cwd, timeout=self.timeout,
         )
+        stdout = proc.stdout or ""
         if proc.returncode != 0:
-            raise RuntimeError(
+            raise ModelCallError(
                 f"model subprocess exited {proc.returncode}; "
-                f"stderr tail: {(proc.stderr or '')[-300:]}"
+                f"stderr tail: {(proc.stderr or '')[-300:]}",
+                classify_opencode_failure(stdout + "\n" + (proc.stderr or "")),
             )
-        return extract_agent_text(proc.stdout or "")
+        return extract_agent_text(stdout), parse_session_tokens(stdout)
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("shim: " + (fmt % args) + "\n")
@@ -590,6 +717,7 @@ def run_fixtures_suite(
                 "condition": condition,
                 "dir": run_dir,
                 "ok": ok,
+                "tokens": transcript_tokens(run_dir / "transcript-raw.txt"),
                 "expectations": eval_def["expectations"],
             })
             status = "ok" if ok else "FAILED (see transcript-raw.txt)"
@@ -679,6 +807,33 @@ def _live_status_lines(run: dict) -> list[str]:
     return lines
 
 
+def _token_summary_lines(tokens: dict | None) -> list[str]:
+    if not tokens:
+        return ["- Tokens: unavailable (no step_finish usage in transcript)"]
+    measured = ", ".join(
+        f"{TOKEN_LABELS[field]} {tokens[field]}" for field in TOKEN_FIELDS
+    )
+    return [f"- Tokens (measured from step_finish events): {measured}"]
+
+
+def _total_token_lines(runs: list[dict]) -> list[str]:
+    measured = [run["tokens"] for run in runs if run.get("tokens")]
+    if not measured:
+        return []
+    totals = {
+        field: sum(tokens[field] for tokens in measured) for field in TOKEN_FIELDS
+    }
+    summed = ", ".join(
+        f"{TOKEN_LABELS[field]} {totals[field]}" for field in TOKEN_FIELDS
+    )
+    return [
+        "## Token totals",
+        f"- Sessions with step_finish usage: {len(measured)}",
+        f"- Total: {summed}",
+        "",
+    ]
+
+
 def write_index(out: Path, runs: list[dict]) -> Path:
     lines = ["# OpenCode eval run evidence", ""]
     for run in runs:
@@ -689,6 +844,8 @@ def write_index(out: Path, runs: list[dict]) -> Path:
             lines.append(f"- Planted file: {run['planted']}")
         if "ok" in run:
             lines.append(f"- Session: {'ok' if run['ok'] else 'FAILED — see transcript-raw.txt'}")
+        if "tokens" in run:
+            lines += _token_summary_lines(run["tokens"])
         if "status" in run and "ok" not in run:
             lines.append(f"- Detector: {run['status']}")
         if "seam_exit" in run:
@@ -696,6 +853,7 @@ def write_index(out: Path, runs: list[dict]) -> Path:
         lines.append("- Expectations (score by reading the output dir):")
         lines += [f"  {i+1}. {text}" for i, text in enumerate(run["expectations"])]
         lines.append("")
+    lines += _total_token_lines(runs)
     lines.append(
         "Infrastructure failures are recorded, never treated as a completed "
         "run: a session or seam that did not exit clean is marked FAILED or "

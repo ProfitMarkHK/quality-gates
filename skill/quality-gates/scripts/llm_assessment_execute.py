@@ -71,6 +71,17 @@ DEFAULT_HTTP_ALLOWLIST = "10.244.0.0/16,127.0.0.1,localhost"
 REQUEST_ID_HEADERS = ("x-request-id", "x-requestid", "request-id")
 
 TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
+# Error bodies that clearly mean quota/billing exhaustion rather than a plain
+# rate limit: a transient status carrying one of these is not retried.
+_QUOTA_EXHAUSTION_MARKERS = (
+    "insufficient_quota",
+    "insufficient credit",
+    "quota exceeded",
+    "exceeded your current quota",
+    "billing hard limit",
+    "credit balance",
+    "out of credits",
+)
 
 
 class _RedirectBlocked(Exception):
@@ -110,6 +121,12 @@ def _is_unreachable_message(message: str) -> bool:
     ))
 
 
+def _body_indicates_quota_exhaustion(body: str) -> bool:
+    """Narrowly recognise quota/billing exhaustion in an HTTP error body."""
+    lowered = body.lower()
+    return any(marker in lowered for marker in _QUOTA_EXHAUSTION_MARKERS)
+
+
 def _strip_code_fences(text: str) -> str:
     """Remove one wrapping markdown code fence so fenced JSON still parses.
 
@@ -146,7 +163,8 @@ def parse_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
-def _int_setting(values: dict[str, str], name: str, default: int) -> int:
+def _int_setting(values: dict[str, str], name: str, default: int,
+                 minimum: int = 1) -> int:
     raw = values.get(name)
     if raw is None or raw == "":
         return default
@@ -154,8 +172,10 @@ def _int_setting(values: dict[str, str], name: str, default: int) -> int:
         parsed = int(raw)
     except ValueError:
         raise ExecutionConfigError(f"{name} must be an integer")
-    if parsed <= 0:
-        raise ExecutionConfigError(f"{name} must be positive")
+    if parsed < minimum:
+        if minimum == 1:
+            raise ExecutionConfigError(f"{name} must be positive")
+        raise ExecutionConfigError(f"{name} must be zero or greater")
     return parsed
 
 
@@ -186,7 +206,9 @@ def load_config(
     max_input_bytes = _int_setting(
         merged, f"{CONFIG_PREFIX}MAX_INPUT_BYTES", DEFAULT_MAX_INPUT_BYTES
     )
-    max_retries = _int_setting(merged, f"{CONFIG_PREFIX}MAX_RETRIES", DEFAULT_MAX_RETRIES)
+    max_retries = _int_setting(
+        merged, f"{CONFIG_PREFIX}MAX_RETRIES", DEFAULT_MAX_RETRIES, minimum=0
+    )
     max_retries = min(max_retries, HARD_MAX_RETRIES)
     max_model_len = _int_setting(
         merged, f"{CONFIG_PREFIX}MAX_MODEL_LEN", DEFAULT_MAX_MODEL_LEN
@@ -876,16 +898,18 @@ class _AssessmentRun:
                 return ("ok", raw)
         except urllib.error.HTTPError as exc:
             try:
-                exc.read()  # drain spooled error body to avoid ResourceWarning noise
+                # Read the spooled error body once: it avoids ResourceWarning
+                # noise and lets classification see quota/billing wording.
+                error_body = exc.read().decode("utf-8", "replace")
             except Exception:
-                pass
-            return ("http", exc)
+                error_body = ""
+            return ("http", (exc, error_body))
         except _RedirectBlocked as exc:
             return ("redirect", exc)
         except Exception as exc:  # noqa: BLE001 — classified by the caller, never raised
             return ("transport", exc)
 
-    def _settle_http_error(self, exc):
+    def _settle_http_error(self, exc, error_body=""):
         """Returns None to retry, or a finished outcome."""
         if exc.code in (401, 403):
             try:
@@ -894,6 +918,14 @@ class _AssessmentRun:
                 pass
             return self.finish(_nonblocking_result(
                 "failed", self.deterministic_review, f"gateway authentication failed: HTTP {exc.code}",
+            ))
+        if exc.code == 402 or (
+            exc.code in TRANSIENT_HTTP_STATUSES
+            and _body_indicates_quota_exhaustion(error_body)
+        ):
+            return self.finish(_nonblocking_result(
+                "failed", self.deterministic_review,
+                f"gateway quota or billing failure: HTTP {exc.code}",
             ))
         if exc.code in TRANSIENT_HTTP_STATUSES and self.attempts < self.max_attempts:
             time.sleep(0.2)
@@ -955,14 +987,16 @@ class _AssessmentRun:
         while self.attempts < self.max_attempts:
             self.attempts += 1
             self.metadata["attempt_count"] = self.attempts
-            remaining = max(1, int(self.deadline - time.monotonic()))
+            # No floor here: a floor would make the check below dead code and
+            # could send the full input with a one-second timeout after expiry.
+            remaining = self.deadline - time.monotonic()
             if remaining <= 0:
                 return self.finish(_nonblocking_result("timed_out", self.deterministic_review, "assessment deadline expired"))
             kind, value = self._fetch_attempt(remaining)
             if kind == "http":
-                exc = value
+                exc, error_body = value
                 self.last_error = f"gateway HTTP {exc.code}"
-                outcome = self._settle_http_error(exc)
+                outcome = self._settle_http_error(exc, error_body)
                 if outcome is None:
                     continue
                 return outcome

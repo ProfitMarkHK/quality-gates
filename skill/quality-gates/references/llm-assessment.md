@@ -56,7 +56,13 @@ as usual, so nothing real is ever dropped.
 3. **Target-project material.** Every material item, each with a stable
    `material_id` equal to its repository-relative path, media or text type,
    readability status, and content or supported representation. Do not silently
-   omit an item because its language or file type is unfamiliar.
+   omit an item because its language or file type is unfamiliar. Binary files
+   are represented by a metadata-only placeholder (`kind: binary`,
+   `encoding: binary-omitted`, `size_bytes`) with no content bytes: the
+   `material_id`, path, and file listing stay visible and referenceable, but
+   binary content never reaches the model. Directory symlinks and Windows
+   reparse points (junctions) are recorded as unreadable placeholders and are
+   never followed.
 
 The serialized package has explicit `[ASSESSMENT_CONTRACT]`,
 `[DETERMINISTIC_REVIEW]`, and `[TARGET_PROJECT_MATERIAL]` sections. Material
@@ -152,8 +158,11 @@ Request policy: OpenAI-compatible chat completions by default,
 Anthropic-compatible messages as the explicitly configured alternative;
 deterministic settings (temperature 0, no tools, no function calling,
 JSON-only response); total deadline 60s by default; at most one retry for
-transient rate-limit or server errors. Authentication, configuration,
-validation, malformed-response, and timeout errors are never retried.
+transient rate-limit or server errors. Authentication (401/403),
+quota/billing exhaustion (402, or a 429/5xx body that clearly reports
+insufficient quota or credit rather than plain rate limiting), configuration,
+validation, malformed-response, and timeout errors are never retried. When
+the deadline is already exhausted, no request is sent at all.
 Missing or disabled configuration is `unavailable`; unreachable capability
 is `unavailable`; deadline expiry is `timed_out`; malformed or
 contract-invalid output is `failed`; valid incomplete output is `partial`;
@@ -224,7 +233,7 @@ set; absent means ambient auth), `QUALITY_GATES_LLM_TIMEOUT_SECONDS` (60),
 dynamic: `min(configured, 393216 − input_tokens − 512)` via best-effort
 `count_tokens` sizing with bytes/4 fallback),
 `QUALITY_GATES_LLM_MAX_INPUT_BYTES` (200000 local pre-check),
-`QUALITY_GATES_LLM_MAX_RETRIES` (1, hard-capped),
+`QUALITY_GATES_LLM_MAX_RETRIES` (1, hard-capped; 0 disables retries),
 `QUALITY_GATES_LLM_HTTP_ALLOWLIST` (comma-separated hosts/CIDRs for plain
 `http://`; default office range plus loopback; `https://` always TLS-verified).
 `QUALITY_GATES_LLM_EXCLUDE_PATTERNS` (optional comma-separated repo-relative

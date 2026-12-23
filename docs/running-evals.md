@@ -171,6 +171,22 @@ runs. Scoring stays human: the index lists every run's output dir,
 assessment status, reasons, quarantine files, and the eval's expectations;
 read the output dirs and score them.
 
+### Token accounting in INDEX.md
+
+Each fixture session's `transcript-raw.txt` is parsed for `step_finish`
+events, and the token counts those events report are written per session
+into `INDEX.md` -- input, output, reasoning, cache read, cache write -- with
+totals across the sessions that reported usage. A transcript with no
+`step_finish` usage (or none at all) is reported as unavailable, never as
+zero.
+
+The local shim returns the same measured usage in its chat-completions
+`usage` object, folding cached input into `prompt_tokens` and reasoning into
+`completion_tokens` so `total_tokens` stays their sum. When the model call's
+JSON output carries no usage, the shim falls back to the previous bytes/4
+estimate and labels the response with `"usage_estimated": true`, so an
+estimate is never mistaken for a measurement.
+
 Known limitation, stated after a real incident: fixture sessions run with
 `--auto` and no OpenCode sandbox confines them to a directory — prompts
 alone did not stop two sessions from wandering to the skill's home

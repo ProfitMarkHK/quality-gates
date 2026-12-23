@@ -96,7 +96,13 @@ inspect the tree by hand and gather the same facts.
 
 ### Phase 1.5. Run the optional LLM assessment
 
-Read `references/llm-assessment.md`. After deterministic evidence collection,
+First check whether an assessment is configured: `QUALITY_GATES_LLM_ENABLED=1`
+(see `.env.example`), or the task supplies an approved secure LLM capability or
+asks for the assessment. If none is, record `unavailable` with the reason
+"not configured" and go to Phase 2 without reading
+`references/llm-assessment.md` or building the input package.
+
+Otherwise read `references/llm-assessment.md`. After deterministic evidence collection,
 pipe the detector's JSON report through `scripts/llm_assessment_contract.py` to
 build the input package. Operator-only `QUALITY_GATES_LLM_EXCLUDE_PATTERNS`
 (env/`.env`) may replace oversized generated files with `excluded` placeholders
