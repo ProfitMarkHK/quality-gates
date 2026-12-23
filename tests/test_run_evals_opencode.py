@@ -1196,6 +1196,30 @@ class BaselineCacheRunTests(unittest.TestCase):
         self.assertTrue(runs[1]["cached"])
         self.assertEqual(restored, STEP_FINISH)
 
+    def test_failed_restore_reruns_and_rewrites_the_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            self._run(root / "out1", cache, self._ok_session([]))
+            prompts = []
+
+            def session(model, cwd, prompt, timeout, env=None):
+                prompts.append(prompt)
+                return True, "report", STEP_FINISH
+
+            with mock.patch.object(
+                    self.mod, "restore_cache_entry",
+                    side_effect=OSError("partial entry")):
+                runs = self._run(root / "out2", cache, session)
+            run_dir = root / "out2" / "eval-0-without"
+            prompt_file = (run_dir / "prompt.txt").read_text(encoding="utf-8")
+            transcript = (run_dir / "transcript-raw.txt").read_text(encoding="utf-8")
+        self.assertEqual(len(prompts), 2)  # with arm + re-run baseline arm
+        self.assertNotIn("cached", runs[1])
+        self.assertEqual(prompt_file, prompts[1])
+        self.assertIn("do it", prompt_file)
+        self.assertEqual(transcript, STEP_FINISH)
+
     def test_ttl_expiry_reruns_the_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1302,14 +1326,20 @@ class IsolatedConfigTests(unittest.TestCase):
             "OPENCODE_CONFIG_DIR": "ambient-dir",
             "OPENCODE_CLI_CONFIG_CONTENT": "{}",
         }
-        env = self.mod.isolated_env("fixtures", base_env=base)
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp) / "isolated-config"
+            env = self.mod.isolated_env("fixtures", config_dir, base_env=base)
+            self.assertTrue(config_dir.is_dir())
         for name in self.mod.AMBIENT_OPENCODE_CONFIG_VARS:
-            if name == "OPENCODE_CONFIG_CONTENT":
-                continue  # replaced, not merely removed
+            if name in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"):
+                continue  # replaced with this run's own values, not ambient
             self.assertNotIn(name, env)
         self.assertEqual(env["PATH"], "/bin")
         self.assertEqual(env["HOME"], "/home/me")
+        self.assertEqual(env["OPENCODE_CONFIG_DIR"], str(config_dir))
+        self.assertNotEqual(env["OPENCODE_CONFIG_DIR"], "ambient-dir")
         self.assertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+        self.assertEqual(env["OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"], "1")
         self.assertEqual(
             json.loads(env["OPENCODE_CONFIG_CONTENT"]),
             self.mod.isolated_config("fixtures"),

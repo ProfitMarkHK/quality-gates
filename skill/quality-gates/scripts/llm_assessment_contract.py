@@ -991,17 +991,13 @@ def _validate_result_tail(result: dict, status: str) -> None:
             )
 
 
-def validate_result(
-    result: dict,
-    deterministic_review: dict,
-    material_ids: set[str],
-) -> dict:
+def validate_result(result: dict, material_ids: set[str]) -> dict:
     """Validate and return an advisory result without changing its values.
 
-    ``deterministic_review`` is the locally held trusted evidence. The model
-    must not return it; any response carrying it is rejected. Callers attach
-    the trusted copy to the final result with ``with_trusted_deterministic_review``
-    after validation.
+    The deterministic review is locally held trusted evidence, not input to
+    validation: the model must not return it, and any response carrying it is
+    rejected. Callers attach the trusted copy to the final result with
+    ``with_trusted_deterministic_review`` after validation.
     """
     status = _validate_result_head(result)
     observation_ids = _validate_observations(result, material_ids)
@@ -1054,7 +1050,7 @@ def main() -> int:
             with Path(sys.argv[3]).open(encoding="utf-8") as stream:
                 result = json.load(stream)
             material_ids = {item["material_id"] for item in package["materials"]}
-            result = validate_result(result, deterministic_review, material_ids)
+            result = validate_result(result, material_ids)
             result = with_trusted_deterministic_review(result, deterministic_review)
         except (AssessmentContractError, OSError, TypeError, ValueError) as exc:
             result = _failed_result(deterministic_review, str(exc))

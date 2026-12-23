@@ -780,7 +780,7 @@ class _AssessmentRun:
                 "failed", self.deterministic_review, "repair output was not valid JSON",
             ))
         try:
-            repair_result = validate_result(repair_candidate, self.deterministic_review, self.material_ids)
+            repair_result = validate_result(repair_candidate, self.material_ids)
         except (AssessmentContractError, TypeError, ValueError) as exc:
             latest_rule = getattr(exc, "rule", "")
             latest_id = _sanitize_echo(getattr(exc, "observation_id", ""))
@@ -976,7 +976,7 @@ class _AssessmentRun:
                 text, None, None, "model output was not valid JSON"
             )
         try:
-            result = validate_result(candidate, self.deterministic_review, self.material_ids)
+            result = validate_result(candidate, self.material_ids)
         except (AssessmentContractError, TypeError, ValueError) as exc:
             # Record the machine-readable violation (rule + observation id) for
             # downstream use; the human-facing result payload stays unchanged.

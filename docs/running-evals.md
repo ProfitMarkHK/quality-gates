@@ -203,16 +203,26 @@ cache for merge and release comparisons.
 ### Isolated eval config (opt-in)
 
 `--isolated-config` runs each eval subprocess with a minimal OpenCode
-configuration: ambient MCP servers, skills, plugins and instructions are
-stripped. The config is passed inline to that subprocess only
-(`OPENCODE_CONFIG_CONTENT`, with project config disabled); the operator's real
-OpenCode config files are never modified. Isolated subprocesses run with
-`--standalone` (a private server), because the background service keeps the
-config it was started with and ignores the inline one. Fixture sessions keep file and shell
-tools plus the skill under test; the shim's model call uses a tool-less agent.
-`INDEX.md` records whether isolated config was used so token lines stay
-comparable between runs. The effect is to be measured by comparing `INDEX.md`
-token lines with and without the flag; no savings are claimed here.
+configuration. The inline config (`OPENCODE_CONFIG_CONTENT`, with project
+config disabled) is merged into the operator's config rather than replacing
+it, so by itself it cannot remove ambient instructions. To strip them, the
+subprocess's global config directory is redirected to an empty directory
+under the run output (`OPENCODE_CONFIG_DIR`), which removes the global
+`AGENTS.md` and any `instructions` listed in the operator's
+`opencode.jsonc`, and `CLAUDE.md` discovery is disabled. Auth lives in the
+data directory, not the config directory, so credentials keep working;
+providers or models defined only in the operator's config are not available
+to isolated runs. The operator's real OpenCode config files are never
+modified. Isolated subprocesses run with `--standalone` (a private server),
+because the background service keeps the config it was started with and
+ignores the inline one. MCP, skill and plugin use is denied by policy,
+because those overlays merge too. Fixture sessions keep file and shell tools
+plus the skill under test; the shim's model call uses a tool-less agent.
+Instruction files that belong to the fixture project are part of the task and
+are not stripped. `INDEX.md` records whether isolated config was used so
+token lines stay comparable between runs. The effect is to be measured by
+comparing `INDEX.md` token lines with and without the flag; no savings are
+claimed here.
 
 ### Token accounting in INDEX.md
 

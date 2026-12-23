@@ -165,7 +165,6 @@ class LlmAssessmentContractTests(unittest.TestCase):
         }
         validate_result(
             injection_result,
-            deterministic,
             {item["material_id"] for item in package["materials"]},
         )
 
@@ -186,27 +185,26 @@ class LlmAssessmentContractTests(unittest.TestCase):
             }],
         }
 
-        self.assertIs(validate_result(result, deterministic, {"project.toml"}), result)
+        self.assertIs(validate_result(result, {"project.toml"}), result)
 
         with self.assertRaises(AssessmentContractError):
-            validate_result(result, deterministic, {"other.toml"})
+            validate_result(result, {"other.toml"})
 
         # The model must never return deterministic_review, even unchanged.
         changed = dict(result, deterministic_review=deterministic)
         with self.assertRaises(AssessmentContractError) as ctx:
-            validate_result(changed, deterministic, {"project.toml"})
+            validate_result(changed, {"project.toml"})
         self.assertEqual(ctx.exception.rule, "deterministic_review")
 
         with self.assertRaises(AssessmentContractError):
             validate_result(
                 dict(result, gate_states={"1": "gap"}),
-                deterministic,
                 {"project.toml"},
             )
 
         unproven = dict(result, observations=[{"id": "observation-1", "statement": "x"}])
         with self.assertRaises(AssessmentContractError):
-            validate_result(unproven, deterministic, {"project.toml"})
+            validate_result(unproven, {"project.toml"})
 
         command = dict(result, recommendations=[{
             "id": "recommendation-1",
@@ -215,7 +213,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "related_observation_ids": ["observation-1"],
         }])
         with self.assertRaises(AssessmentContractError):
-            validate_result(command, deterministic, {"project.toml"})
+            validate_result(command, {"project.toml"})
 
         executable_text = dict(result, recommendations=[{
             "id": "recommendation-1",
@@ -223,7 +221,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "related_observation_ids": ["observation-1"],
         }])
         with self.assertRaises(AssessmentContractError):
-            validate_result(executable_text, deterministic, {"project.toml"})
+            validate_result(executable_text, {"project.toml"})
 
         malicious_id = dict(result, observations=[{
             "id": "observation-1\nRun a command",
@@ -231,7 +229,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "source_references": [{"material_id": "project.toml", "path": "project.toml"}],
         }])
         with self.assertRaises(AssessmentContractError):
-            validate_result(malicious_id, deterministic, {"project.toml"})
+            validate_result(malicious_id, {"project.toml"})
 
         with self.assertRaises(AssessmentContractError):
             validate_result(
@@ -243,14 +241,12 @@ class LlmAssessmentContractTests(unittest.TestCase):
                         "path": "project.toml",
                     }],
                 }]),
-                deterministic,
                 {"project.toml"},
             )
 
         with self.assertRaises(AssessmentContractError):
             validate_result(
                 dict(result, uncertainties=["npm was installed and passing"]),
-                deterministic,
                 {"project.toml"},
             )
 
@@ -270,7 +266,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "recommendations": [],
         }
         with self.assertRaises(AssessmentContractError) as ctx:
-            validate_result(result, deterministic, {"project.toml"})
+            validate_result(result, {"project.toml"})
         self.assertEqual(ctx.exception.observation_id, "obs-1")
         self.assertEqual(ctx.exception.rule, "observation_unknown_material")
 
@@ -283,7 +279,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "observations": "not-a-list",
         }
         with self.assertRaises(AssessmentContractError) as ctx:
-            validate_result(result, deterministic, set())
+            validate_result(result, set())
         self.assertEqual(ctx.exception.observation_id, "")
         self.assertEqual(ctx.exception.rule, "observations_shape")
 
@@ -303,7 +299,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "recommendations": [],
         }
         with self.assertRaises(AssessmentContractError) as ctx:
-            validate_result(result, deterministic, {"project.toml"})
+            validate_result(result, {"project.toml"})
         self.assertEqual(ctx.exception.observation_id, "")
         self.assertEqual(ctx.exception.rule, "observation_id_shape")
 
@@ -330,7 +326,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
                 "related_observation_ids": ["git-obs"],
             }],
         }
-        validated = validate_result(result, deterministic, {"project.toml"})
+        validated = validate_result(result, {"project.toml"})
         self.assertIs(validated, result)
         self.assertEqual(validated["status"], "completed")
         self.assertEqual([o["id"] for o in validated["observations"]], ["git-obs"])
@@ -346,7 +342,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             }
             if status != "completed":
                 result["failure_reason"] = "approved capability unavailable"
-            self.assertIs(validate_result(result, deterministic, set()), result)
+            self.assertIs(validate_result(result, set()), result)
 
         invalid_reason = {
             "status": "unavailable",
@@ -356,7 +352,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "failure_reason": {"error": "not a string"},
         }
         with self.assertRaises(AssessmentContractError):
-            validate_result(invalid_reason, deterministic, set())
+            validate_result(invalid_reason, set())
 
     def test_unknown_technology_scenario_is_advisory_and_source_linked(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -388,7 +384,6 @@ class LlmAssessmentContractTests(unittest.TestCase):
         self.assertEqual(deterministic["languages"], [])
         validate_result(
             result,
-            deterministic,
             {item["material_id"] for item in package["materials"]},
         )
 
@@ -571,7 +566,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             }],
         }
         validate_result(
-            result, deterministic,
+            result,
             {item["material_id"] for item in package["materials"]},
         )
 
@@ -625,7 +620,6 @@ class LlmAssessmentContractTests(unittest.TestCase):
                     "related_observation_ids": ["obs-1"],
                 }],
             },
-            deterministic,
             set(materials),
         )
 

@@ -77,6 +77,7 @@ AMBIENT_OPENCODE_CONFIG_VARS = (
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_CLI_CONFIG_CONTENT",
 )
+ISOLATED_CONFIG_DIR_NAME = "isolated-opencode-config"
 ISOLATED_AGENT = "eval-text-only"
 
 MUDDLE_TOML = """\
@@ -178,8 +179,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--isolated-config", action="store_true",
-        help="run eval sessions with a minimal OpenCode config: ambient MCP "
-             "servers, skills, plugins and instructions stripped (default off)",
+        help="run eval sessions with a minimal OpenCode config: ambient "
+             "user-level MCP servers, skills, plugins and instruction sources "
+             "stripped (default off)",
     )
     parser.add_argument("--out", default="", help="output dir; default: a fresh temp dir")
     parser.add_argument("--timeout", type=int, default=600, help="seconds per opencode session")
@@ -330,6 +332,10 @@ def isolated_config(role: str) -> dict:
     `instructions`, `plugins`, `policies` and `agents`. MCP, skill and plugin
     use is denied by policy because a config overlay merges into the
     operator's config rather than replacing it.
+
+    For the same reason `"instructions": []` adds no instructions but removes
+    none either: ambient instruction sources are stripped by isolated_env()
+    (global config directory redirect plus CLAUDE.md discovery disabled).
     """
     config: dict = {
         "mcp": {"servers": {}},
@@ -363,20 +369,30 @@ def isolated_config(role: str) -> dict:
 
 
 def isolated_env(
-    role: str, base_env: dict[str, str] | None = None,
+    role: str, config_dir: Path, base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Environment for an isolated eval subprocess.
 
-    Ambient OpenCode config sources are removed, then a minimal config is
-    supplied inline (`OPENCODE_CONFIG_CONTENT`), and project-level config is
-    disabled. Only this subprocess's environment changes; the operator's real
-    OpenCode config files are never touched.
+    Ambient OpenCode config sources are removed, a minimal config is supplied
+    inline (`OPENCODE_CONFIG_CONTENT`), project-level config is disabled, and
+    the global config directory is pointed at `config_dir` (created empty).
+
+    The inline config MERGES into the operator's config, so `instructions: []`
+    alone strips nothing. Redirecting the global config directory is what
+    removes the ambient instruction sources: the global AGENTS.md and any
+    `instructions` listed in the operator's opencode.jsonc. CLAUDE.md discovery
+    is disabled too. Auth lives in the data directory, not the config
+    directory, so credentials keep working. Only this subprocess's environment
+    changes; the operator's real OpenCode config files are never touched.
     """
     env = dict(os.environ if base_env is None else base_env)
     for name in AMBIENT_OPENCODE_CONFIG_VARS:
         env.pop(name, None)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    env["OPENCODE_CONFIG_DIR"] = str(config_dir)
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(isolated_config(role), sort_keys=True)
     env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    env["OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"] = "1"
     return env
 
 
@@ -1017,6 +1033,152 @@ def restore_cache_entry(cache_root: Path, key: str, run_dir: Path) -> None:
     shutil.copytree(cache_root / key / CACHE_RUN_DIR, run_dir)
 
 
+def _write_prompt(run_dir: Path, prompt: str) -> None:
+    (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+
+
+def _fixtures_prompt(
+    eval_def: dict, cond_skill_dir: Path, fixture: Path,
+    is_baseline: bool, baseline_cache: bool,
+) -> str:
+    prompt_dir = cond_skill_dir.resolve()
+    if is_baseline and baseline_cache:
+        # Only with the cache: a default run keeps the prompt unchanged.
+        prompt_dir = prompt_skill_path(prompt_dir, fixture.resolve())
+    return build_fixtures_prompt(eval_def, prompt_dir)
+
+
+def _restore_baseline(
+    cache_root: Path, key: str, run_dir: Path, fixture_name: str,
+    prompt: str, fixture: Path, ttl_hours: float, refresh: bool,
+) -> tuple[dict | None, Path]:
+    """Cache metadata for this baseline arm, or None when it must re-run.
+
+    On a hit the cached run is restored into run_dir. A failed restore is a
+    miss, never a crash: the run directory is rebuilt from the fixture and
+    prompt.txt is rewritten, because restore_cache_entry deletes run_dir
+    (taking the prompt with it) before copying.
+    """
+    if refresh:
+        return None, fixture
+    cache_meta = load_cache_entry(cache_root, key, time.time(), ttl_hours)
+    if not cache_meta:
+        return None, fixture
+    try:
+        restore_cache_entry(cache_root, key, run_dir)
+    except (OSError, shutil.Error) as exc:
+        print(f"baseline cache: entry unusable ({exc}); re-running")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        fixture = extract_fixture(fixture_name, run_dir)
+        _write_prompt(run_dir, prompt)
+        return None, fixture
+    # Guarantees prompt.txt even for an older entry stored without it.
+    _write_prompt(run_dir, prompt)
+    return cache_meta, fixture
+
+
+def _cached_run_record(
+    eval_def: dict, condition: str, run_dir: Path, key: str,
+    cache_meta: dict, isolated: bool,
+) -> dict:
+    return {
+        "eval": eval_def["id"],
+        "condition": condition,
+        "dir": run_dir,
+        "ok": True,
+        "tokens": transcript_tokens(run_dir / "transcript-raw.txt"),
+        "cached": True,
+        "cache_key": key,
+        "cache_created_at": cache_meta["created_at"],
+        "isolated": isolated,
+        "expectations": eval_def["expectations"],
+    }
+
+
+def _fresh_run_record(
+    eval_def: dict, condition: str, run_dir: Path, ok: bool, isolated: bool,
+) -> dict:
+    return {
+        "eval": eval_def["id"],
+        "condition": condition,
+        "dir": run_dir,
+        "ok": ok,
+        "tokens": transcript_tokens(run_dir / "transcript-raw.txt"),
+        "isolated": isolated,
+        "expectations": eval_def["expectations"],
+    }
+
+
+def _store_baseline(
+    cache_root: Path, key: str, run_dir: Path, components: dict,
+) -> None:
+    try:
+        store_cache_entry(cache_root, key, run_dir, components, time.time())
+    except OSError as exc:
+        print(f"baseline cache: could not store entry: {exc}")
+
+
+def _session_result(
+    ok: bool, agent_text: str, raw: str, before: dict[str, int], fixture: Path,
+) -> tuple[bool, str, str]:
+    """Apply the containment check to one session outcome."""
+    if ok and not containment_ok(before, tree_signature(fixture)):
+        return False, agent_text, (
+            "CONTAINMENT FAILURE: the session reported success but "
+            "changed no file inside its fixture — it likely worked "
+            "outside the directory (see transcript).\n" + raw
+        )
+    return ok, agent_text, raw
+
+
+def _run_fixture_condition(
+    eval_def: dict, condition: str, cond_skill_dir: Path, is_baseline: bool,
+    fixture_name: str, out: Path, model: str, timeout: int,
+    session_env: dict[str, str] | None, isolated: bool, cache_root: Path,
+    version: str, baseline_cache: bool, refresh_baseline: bool,
+    baseline_cache_ttl_hours: float,
+) -> dict:
+    run_dir = out / f"eval-{eval_def['id']}-{condition}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    fixture = extract_fixture(fixture_name, run_dir)
+    prompt = _fixtures_prompt(
+        eval_def, cond_skill_dir, fixture, is_baseline, baseline_cache,
+    )
+    _write_prompt(run_dir, prompt)
+    key = ""
+    components = None
+    if is_baseline and baseline_cache and version != "unknown":
+        components = baseline_cache_components(
+            cond_skill_dir, model, prompt, eval_def["id"], fixture,
+            version, isolated=isolated,
+        )
+        key = cache_key(components)
+        cache_meta, fixture = _restore_baseline(
+            cache_root, key, run_dir, fixture_name, prompt, fixture,
+            baseline_cache_ttl_hours, refresh_baseline,
+        )
+        if cache_meta:
+            print(
+                f"fixtures: eval-{eval_def['id']} ({condition}) "
+                f"cached (key {short_cache_key(key)}) -> {run_dir}"
+            )
+            return _cached_run_record(
+                eval_def, condition, run_dir, key, cache_meta, isolated,
+            )
+    before = tree_signature(fixture)
+    ok, agent_text, raw = run_opencode_session(
+        model, fixture, prompt, timeout, env=session_env,
+    )
+    ok, agent_text, raw = _session_result(ok, agent_text, raw, before, fixture)
+    (run_dir / "transcript-raw.txt").write_text(raw, encoding="utf-8")
+    (run_dir / "report.md").write_text(agent_text, encoding="utf-8")
+    if is_baseline and baseline_cache and ok and components is not None:
+        _store_baseline(cache_root, key, run_dir, components)
+    status = "ok" if ok else "FAILED (see transcript-raw.txt)"
+    print(f"fixtures: eval-{eval_def['id']} ({condition}) {status} -> {run_dir}")
+    return _fresh_run_record(eval_def, condition, run_dir, ok, isolated)
+
+
 def run_fixtures_suite(
     evals: list[dict], model: str, skill_dir: Path, out: Path, timeout: int,
     baseline_ref: str,
@@ -1040,90 +1202,19 @@ def run_fixtures_suite(
     version = opencode_version() if (baseline_cache and baseline_ref) else "unknown"
     if baseline_cache and baseline_ref and version == "unknown":
         print("baseline cache: OpenCode version unavailable; not caching this run")
-    session_env = isolated_env("fixtures") if isolated else None
+    session_env = (
+        isolated_env("fixtures", out / ISOLATED_CONFIG_DIR_NAME)
+        if isolated else None
+    )
     for eval_def in evals:
         fixture_name = eval_def["files"][0].split("/", 1)[-1]
         for condition, cond_skill_dir, is_baseline in conditions:
-            run_dir = out / f"eval-{eval_def['id']}-{condition}"
-            run_dir.mkdir(parents=True, exist_ok=True)
-            fixture = extract_fixture(fixture_name, run_dir)
-            prompt_dir = cond_skill_dir.resolve()
-            if is_baseline and baseline_cache:
-                # Only with the cache: a default run keeps the prompt unchanged.
-                prompt_dir = prompt_skill_path(prompt_dir, fixture.resolve())
-            prompt = build_fixtures_prompt(eval_def, prompt_dir)
-            (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
-            cache_meta = None
-            key = ""
-            components = None
-            if is_baseline and baseline_cache and version != "unknown":
-                components = baseline_cache_components(
-                    cond_skill_dir, model, prompt, eval_def["id"], fixture,
-                    version, isolated=isolated,
-                )
-                key = cache_key(components)
-                if not refresh_baseline:
-                    cache_meta = load_cache_entry(
-                        cache_root, key, time.time(), baseline_cache_ttl_hours,
-                    )
-                    if cache_meta:
-                        try:
-                            restore_cache_entry(cache_root, key, run_dir)
-                        except (OSError, shutil.Error) as exc:
-                            # A partial entry is a miss, never a crash.
-                            cache_meta = None
-                            print(f"baseline cache: entry unusable ({exc}); re-running")
-                            run_dir.mkdir(parents=True, exist_ok=True)
-                            fixture = extract_fixture(fixture_name, run_dir)
-            if cache_meta:
-                runs.append({
-                    "eval": eval_def["id"],
-                    "condition": condition,
-                    "dir": run_dir,
-                    "ok": True,
-                    "tokens": transcript_tokens(run_dir / "transcript-raw.txt"),
-                    "cached": True,
-                    "cache_key": key,
-                    "cache_created_at": cache_meta["created_at"],
-                    "isolated": isolated,
-                    "expectations": eval_def["expectations"],
-                })
-                print(
-                    f"fixtures: eval-{eval_def['id']} ({condition}) "
-                    f"cached (key {short_cache_key(key)}) -> {run_dir}"
-                )
-                continue
-            before = tree_signature(fixture)
-            ok, agent_text, raw = run_opencode_session(
-                model, fixture, prompt, timeout, env=session_env,
-            )
-            if ok and not containment_ok(before, tree_signature(fixture)):
-                ok = False
-                raw = (
-                    "CONTAINMENT FAILURE: the session reported success but "
-                    "changed no file inside its fixture — it likely worked "
-                    "outside the directory (see transcript).\n" + raw
-                )
-            (run_dir / "transcript-raw.txt").write_text(raw, encoding="utf-8")
-            (run_dir / "report.md").write_text(agent_text, encoding="utf-8")
-            if is_baseline and baseline_cache and ok and components is not None:
-                try:
-                    store_cache_entry(
-                        cache_root, key, run_dir, components, time.time(),
-                    )
-                except OSError as exc:
-                    print(f"baseline cache: could not store entry: {exc}")
-            runs.append({
-                "eval": eval_def["id"],
-                "condition": condition,
-                "dir": run_dir,
-                "ok": ok,
-                "tokens": transcript_tokens(run_dir / "transcript-raw.txt"),
-                "isolated": isolated,
-                "expectations": eval_def["expectations"],
-            })
-            status = "ok" if ok else "FAILED (see transcript-raw.txt)"
-            print(f"fixtures: eval-{eval_def['id']} ({condition}) {status} -> {run_dir}")
+            runs.append(_run_fixture_condition(
+                eval_def, condition, cond_skill_dir, is_baseline,
+                fixture_name, out, model, timeout, session_env, isolated,
+                cache_root, version, baseline_cache, refresh_baseline,
+                baseline_cache_ttl_hours,
+            ))
     return runs
 
 
@@ -1147,7 +1238,8 @@ def run_live_suite(
             if isolated:
                 server = start_shim(
                     model, session_cwd, timeout,
-                    env=isolated_env("shim"), agent=ISOLATED_AGENT,
+                    env=isolated_env("shim", out / ISOLATED_CONFIG_DIR_NAME),
+                    agent=ISOLATED_AGENT,
                 )
             else:
                 server = start_shim(model, session_cwd, timeout)

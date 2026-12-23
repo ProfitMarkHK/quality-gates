@@ -38,12 +38,20 @@ with the deterministic review remaining authoritative:
   skill tree, model, prompt, fixture, OpenCode version and isolated-config
   mode). Cached sessions are labelled in `INDEX.md` and excluded from token
   totals.
+- `--isolated-config` also points `OPENCODE_CONFIG_DIR` at an empty directory
+  and disables `CLAUDE.md` discovery, so the operator's config document, its
+  `instructions` list and the global `AGENTS.md` are no longer loaded.
+  Providers or models defined only in the operator's config are unavailable to
+  isolated runs. A failed baseline-cache restore now re-runs with `prompt.txt`
+  rewritten.
+- `validate_result` takes `(result, material_ids)`; the unused
+  `deterministic_review` parameter is gone.
 - `detect_project.py` skips `.claude/worktrees` by path, `graphify-out` and
   `test-baselines` by name, and root-level `logs`. It does not skip `.claude`
   (Gate 12 needs `.claude/skills`) or `data` (a common source package name).
 
 On Windows the unit suite keeps its pre-existing environment-dependent
-failures; the 224 tests in this branch add no new failures against `1ec0a3a`.
+failures; the 225 tests in this branch add no new failures against `1ec0a3a`.
 
 ### Launch the OpenCode CLI from the eval runner on Windows
 
