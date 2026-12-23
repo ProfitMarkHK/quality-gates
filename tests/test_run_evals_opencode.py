@@ -493,6 +493,71 @@ class LiveSuiteShimBindingTests(unittest.TestCase):
             server.server_close.assert_called_once()
 
 
+class ShimUsageLogTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def _handler(self, log):
+        Bound = type("BoundShimHandler", (self.mod.ShimHandler,), {
+            "model": "m", "session_cwd": ".", "timeout": 5, "usage_log": log,
+        })
+        return Bound.__new__(Bound)
+
+    def test_run_model_records_each_calls_measured_tokens(self):
+        step = json.dumps({"type": "step_finish", "part": {"tokens": {
+            "input": 10, "output": 2, "reasoning": 1,
+            "cache": {"read": 4, "write": 0}}}})
+        ok = mock.Mock(returncode=0, stderr="", stdout=step + "\n")
+        bare = mock.Mock(returncode=0, stderr="", stdout="not json\n")
+        failed = mock.Mock(returncode=1, stderr="boom", stdout=step + "\n")
+        log = []
+        handler = self._handler(log)
+        with mock.patch.object(self.mod, "run_opencode_cli",
+                               side_effect=[ok, bare, failed]):
+            handler._run_model("a")
+            handler._run_model("b")
+            with self.assertRaises(self.mod.ModelCallError):
+                handler._run_model("c")
+        self.assertEqual(len(log), 3)
+        self.assertIsNone(log[1])
+        totals = self.mod.shim_usage_totals(log)
+        self.assertEqual(totals["input"], 20)
+        self.assertEqual(totals["cache_read"], 8)
+        self.assertEqual(totals["steps"], 2)
+
+    def test_totals_are_unavailable_when_no_call_reported_usage(self):
+        self.assertIsNone(self.mod.shim_usage_totals([]))
+        self.assertIsNone(self.mod.shim_usage_totals([None, None]))
+
+    def test_start_shim_binds_a_fresh_usage_log(self):
+        first = self.mod.start_shim("m", Path("."), 5)
+        second = self.mod.start_shim("m", Path("."), 5)
+        try:
+            self.assertEqual(first.RequestHandlerClass.usage_log, [])
+            self.assertIsNot(first.RequestHandlerClass.usage_log,
+                             second.RequestHandlerClass.usage_log)
+        finally:
+            for server in (first, second):
+                server.shutdown()
+                server.server_close()
+
+    def test_index_shows_live_shim_calls_and_measured_tokens(self):
+        runs = [{
+            "eval": 6, "dir": Path("/tmp/run6"), "seam_exit": 0,
+            "result": {"result": {"status": "completed"}},
+            "quarantine": [], "shim_calls": 2,
+            "tokens": {"input": 20, "output": 4, "reasoning": 2,
+                       "cache_read": 8, "cache_write": 0, "steps": 2},
+            "expectations": ["x"],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            text = self.mod.write_index(Path(tmp), runs).read_text(encoding="utf-8")
+        self.assertIn("- Shim model calls: 2", text)
+        self.assertIn("input 20", text)
+        self.assertIn("cache read 8", text)
+        self.assertIn("## Token totals", text)
+
+
 class IndexWritingTests(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()

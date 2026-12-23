@@ -223,6 +223,9 @@ totals across the sessions that reported usage. A transcript with no
 `step_finish` usage (or none at all) is reported as unavailable, never as
 zero.
 
+For the live suite, `INDEX.md` records how many model calls the shim made
+for each eval and the measured tokens summed over those agent sessions.
+
 The local shim returns the same measured usage in its chat-completions
 `usage` object, folding cached input into `prompt_tokens` and reasoning into
 `completion_tokens` so `total_tokens` stays their sum. When the model call's

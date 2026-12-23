@@ -696,6 +696,9 @@ class ShimHandler(BaseHTTPRequestHandler):
     timeout = 240
     env: dict[str, str] | None = None
     agent: str | None = None
+    # One entry per model call (token totals, or None when the call reported
+    # no usage). start_shim binds a fresh list; None means "not recording".
+    usage_log: list | None = None
 
     def _json(self, code: int, body: dict) -> None:
         payload = json.dumps(body).encode("utf-8")
@@ -794,13 +797,16 @@ class ShimHandler(BaseHTTPRequestHandler):
             call["env"] = self.env
         proc = run_opencode_cli(*args, **call)
         stdout = proc.stdout or ""
+        tokens = parse_session_tokens(stdout)
+        if self.usage_log is not None:
+            self.usage_log.append(tokens)
         if proc.returncode != 0:
             raise ModelCallError(
                 f"model subprocess exited {proc.returncode}; "
                 f"stderr tail: {(proc.stderr or '')[-300:]}",
                 classify_opencode_failure(stdout + "\n" + (proc.stderr or "")),
             )
-        return extract_agent_text(stdout), parse_session_tokens(stdout)
+        return extract_agent_text(stdout), tokens
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("shim: " + (fmt % args) + "\n")
@@ -816,10 +822,23 @@ def start_shim(
         "timeout": timeout,
         "env": env,
         "agent": agent,
+        "usage_log": [],
     })
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def shim_usage_totals(usage_log: list) -> dict | None:
+    """Summed measured tokens over a shim's model calls, None if none reported."""
+    measured = [tokens for tokens in usage_log if tokens]
+    if not measured:
+        return None
+    totals = {
+        field: sum(tokens[field] for tokens in measured) for field in TOKEN_FIELDS
+    }
+    totals["steps"] = sum(tokens.get("steps", 0) for tokens in measured)
+    return totals
 
 
 def tree_signature(root: Path) -> dict[str, int]:
@@ -1157,6 +1176,7 @@ def run_live_suite(
                 skill_dir, fixture, config_dir, deterministic, run_dir,
             )
             parsed = parse_result(stdout)
+            usage_log = list(server.RequestHandlerClass.usage_log or [])
             runs.append({
                 "eval": eval_def["id"],
                 "dir": run_dir,
@@ -1164,6 +1184,8 @@ def run_live_suite(
                 "seam_exit": rc,
                 "result": parsed,
                 "isolated": isolated,
+                "tokens": shim_usage_totals(usage_log),
+                "shim_calls": len(usage_log),
                 "quarantine": [
                     str(p)
                     for p in (config_dir / "quarantine").glob("*") if p.is_file()
@@ -1279,6 +1301,11 @@ def write_index(out: Path, runs: list[dict]) -> Path:
         if "isolated" in run:
             lines.append(
                 f"- Isolated config: {'yes' if run['isolated'] else 'no'}"
+            )
+        if "shim_calls" in run:
+            lines.append(
+                f"- Shim model calls: {run['shim_calls']} "
+                "(tokens below are summed over these agent sessions)"
             )
         if "tokens" in run:
             lines += _token_summary_lines(run["tokens"], cached=bool(run.get("cached")))
