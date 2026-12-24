@@ -6,6 +6,15 @@ tagged release. See `docs/deployment-readiness.md`.
 
 ## Unreleased
 
+### Run the opt-in live smoke test through OpenCode
+
+`tests/test_llm_assessment_live.py` now starts the eval runner's local adapter
+and uses an OpenCode model (default `opencode/big-pickle`, override with
+`QUALITY_GATES_LIVE_SMOKE_MODEL`) instead of requiring an operator gateway. It
+is still skipped unless `QUALITY_GATES_LIVE_SMOKE=1`, and it ignores exported
+`QUALITY_GATES_LLM_*` settings, so it no longer checks a real gateway. No skill
+content changed.
+
 ### Reduce token spend in the eval harness and assessment seam
 
 Measured against the OpenCode harness and the optional advisory assessment,

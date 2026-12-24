@@ -1,11 +1,11 @@
 """Pytest-only hermetic guard for operator LLM configuration.
 
 Unit tests assume a clean operator environment; a real exported
-QUALITY_GATES_LLM_* configuration (needed for the opt-in live smoke test)
-would otherwise leak into env-sensitive tests such as the config-directory
-refusal test. Strip operator LLM vars for every test outside the live
-module, whether or not the live smoke test is opted in. The live module
-keeps its real env (it skips without it).
+QUALITY_GATES_LLM_* configuration would otherwise leak into env-sensitive tests
+such as the config-directory refusal test. Strip operator LLM vars for every
+test outside the live module, whether or not the live smoke test is opted in.
+The live module is exempt: it builds its own config and ignores these
+variables.
 """
 
 import os

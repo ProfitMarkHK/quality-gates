@@ -171,6 +171,20 @@ runs. Scoring stays human: the index lists every run's output dir,
 assessment status, reasons, quarantine files, and the eval's expectations;
 read the output dirs and score them.
 
+### Live smoke test (opt-in)
+
+The unit suite skips one live test by default. It runs the assessment seam once
+on a tiny synthetic project, through the same local adapter:
+
+```bash
+QUALITY_GATES_LIVE_SMOKE=1 python3 -m unittest tests.test_llm_assessment_live
+```
+
+It needs a working `opencode` CLI and sends model requests using your normal
+OpenCode config and login. Set `QUALITY_GATES_LIVE_SMOKE_MODEL` to replace the
+default `opencode/big-pickle`. Exported `QUALITY_GATES_LLM_*` settings are
+ignored, so this test does not check a real gateway.
+
 ### Baseline arm cache (opt-in)
 
 By default both arms run every time. `--baseline-cache` reuses a previously
