@@ -127,6 +127,21 @@ checklist before tagging a release or sharing the packaged `.skill` file.
     across repeats is not established; no ambient full-session fixture run to
     compare against the isolated fixture session; baseline caching is
     implemented but its hit path has not been measured on a repeated suite.
+- **Iteration 9, 2026-12-24.** Full fixture eval suite 0-4 re-run against
+  `1ec0a3a` on `26bbcaf`, both arms, with `--isolated-config` and
+  `opencode-go/subq-savant-1.5`: 10/10 sessions infrastructure-green. Scored
+  by reading the produced files: with-skill **29/30**, without **30/30**. The
+  single miss was eval-3 (with) expectation 3's literal wording — the model
+  named Clean as preferred, explained clang-tidy as unavailable, and wired
+  the ADR-0001-permitted `cppcheck` fallback into the Makefile lint target
+  instead of `clang-tidy`; the without arm passed 7/7. No cross-language
+  example leakage. Measured totals from `INDEX.md` (isolated): input 608,561,
+  output 84,711, reasoning 176,808, cache read 7,305,728. A single eval-3
+  with-arm re-run is in flight to check variance. On Linux (`ubuntu-latest`)
+  `26bbcaf` passes all 225 unit tests (0 failures, 2 skipped); the 16
+  failures and 1 error seen on Windows are pre-existing, platform-dependent,
+  and reproduce on `1ec0a3a`. Item 3 remains short of 100% on this run
+  pending the eval-3 re-run.
 
 ## Deferred items
 
