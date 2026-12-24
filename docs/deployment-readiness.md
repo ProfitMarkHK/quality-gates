@@ -137,11 +137,12 @@ checklist before tagging a release or sharing the packaged `.skill` file.
   instead of `clang-tidy`; the without arm passed 7/7. No cross-language
   example leakage. Measured totals from `INDEX.md` (isolated): input 608,561,
   output 84,711, reasoning 176,808, cache read 7,305,728. A single eval-3
-  with-arm re-run is in flight to check variance. On Linux (`ubuntu-latest`)
+  with-arm re-run timed out at 600 s (infrastructure failure, no score), so
+  the miss remains a one-off observation. On Linux (`ubuntu-latest`)
   `26bbcaf` passes all 225 unit tests (0 failures, 2 skipped); the 16
   failures and 1 error seen on Windows are pre-existing, platform-dependent,
   and reproduce on `1ec0a3a`. Item 3 remains short of 100% on this run
-  pending the eval-3 re-run.
+  with no successful re-run to confirm variance.
 
 ## Deferred items
 
