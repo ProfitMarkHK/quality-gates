@@ -5,8 +5,8 @@ environment (QUALITY_GATES_LLM_ENABLED=1 and QUALITY_GATES_LLM_ENDPOINT).
 Reads no secrets from the repo: every gateway setting comes from process
 env (a local .env outside the target, never committed). Uses a tiny
 synthetic target so the run stays cheap, and asserts the seam contract:
-a completed/partial assessment that echoes the deterministic review
-unchanged with source-backed observations.
+a completed/partial assessment whose final result carries the trusted
+deterministic review unchanged with source-backed observations.
 """
 
 import os

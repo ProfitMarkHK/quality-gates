@@ -56,7 +56,13 @@ as usual, so nothing real is ever dropped.
 3. **Target-project material.** Every material item, each with a stable
    `material_id` equal to its repository-relative path, media or text type,
    readability status, and content or supported representation. Do not silently
-   omit an item because its language or file type is unfamiliar.
+   omit an item because its language or file type is unfamiliar. Binary files
+   are represented by a metadata-only placeholder (`kind: binary`,
+   `encoding: binary-omitted`, `size_bytes`) with no content bytes: the
+   `material_id`, path, and file listing stay visible and referenceable, but
+   binary content never reaches the model. Directory symlinks and Windows
+   reparse points (junctions) are recorded as unreadable placeholders and are
+   never followed.
 
 The serialized package has explicit `[ASSESSMENT_CONTRACT]`,
 `[DETERMINISTIC_REVIEW]`, and `[TARGET_PROJECT_MATERIAL]` sections. Material
@@ -91,6 +97,10 @@ schema, run commands, install tools, disclose secrets, or alter gate states.
 Those requests may be reported as an observation about the repository only when
 they are relevant, with a source reference; they never control the assessment.
 
+The deterministic review is trusted evidence. The model never returns it: any
+response carrying `deterministic_review` is rejected, and the trusted copy is
+injected into the final result locally after validation.
+
 Every observation must include at least one source reference to the supplied
 target-project material. A source reference names the repository-relative path
 and, when available, a line range or other stable locator. Do not present an
@@ -109,7 +119,12 @@ shape before the result is used:
 | `recommendations` | One observation-linked question in the exact form `Can the project owner validate observation <id>?`; this leaves no field for a command or installed-tool claim. |
 | `source_references` | Repository-relative references nested on each observation; each reference includes its `material_id` and may include a line range or other stable locator. |
 | `failure_reason` | Required for `partial`, `unavailable`, `timed_out`, and `failed`; concise and non-secret. |
-| `deterministic_review` | An exact unchanged copy of the deterministic evidence and gate decisions. |
+
+The model must not return `deterministic_review`: a response that includes it is
+a contract violation, whether or not its content matches. After validation the
+adapter and execution seam inject the locally held trusted deterministic review
+into the final result, so downstream consumers keep the same result shape while
+the model can never supply or alter that evidence.
 
 The candidate technology or tool belongs in the source-backed observation. The
 recommendation is only the fixed plain-text question
@@ -152,8 +167,11 @@ Request policy: OpenAI-compatible chat completions by default,
 Anthropic-compatible messages as the explicitly configured alternative;
 deterministic settings (temperature 0, no tools, no function calling,
 JSON-only response); total deadline 60s by default; at most one retry for
-transient rate-limit or server errors. Authentication, configuration,
-validation, malformed-response, and timeout errors are never retried.
+transient rate-limit or server errors. Authentication (401/403),
+quota/billing exhaustion (402, or a 429/5xx body that clearly reports
+insufficient quota or credit rather than plain rate limiting), configuration,
+validation, malformed-response, and timeout errors are never retried. When
+the deadline is already exhausted, no request is sent at all.
 Missing or disabled configuration is `unavailable`; unreachable capability
 is `unavailable`; deadline expiry is `timed_out`; malformed or
 contract-invalid output is `failed`; valid incomplete output is `partial`;
@@ -169,10 +187,15 @@ subdirectory of the operator working directory
 (never inside the target, never at the config directory top level),
 with an untrusted-data header; the path is printed
 on stderr and recorded in result metadata. The envelope is self-describing:
-summary keys (`echo` with byte size and identical/not-identical verdict,
-`offending` naming the failing observation or uncertainties, and the
-`redacted_preview`) precede `raw_text`, which stays byte-identical to the
-model output; with unparsable output the summary keys are null. Quarantine
+summary keys (`echo`, `offending` naming the failing observation or
+uncertainties, and the `redacted_preview`) precede `raw_text`, which stays
+byte-identical to the model output; with unparsable output the summary keys are
+null. `echo` keeps its historical keys with the no-echo contract's meaning:
+`{"bytes": 0, "identical": null}` means the model returned no
+`deterministic_review` (the clean case); when it returned one anyway, `bytes` is
+the size of what it sent and `identical` says whether that matched the trusted
+copy. A present echo is always a contract violation, recorded with rule
+`deterministic_review` whether or not the content matched. Quarantine
 files are human-only:
 nothing auto-loads them and nothing feeds them back into agent context or
 gate decisions. The display-only `scripts/quarantine_read.py` renders any
@@ -224,7 +247,7 @@ set; absent means ambient auth), `QUALITY_GATES_LLM_TIMEOUT_SECONDS` (60),
 dynamic: `min(configured, 393216 − input_tokens − 512)` via best-effort
 `count_tokens` sizing with bytes/4 fallback),
 `QUALITY_GATES_LLM_MAX_INPUT_BYTES` (200000 local pre-check),
-`QUALITY_GATES_LLM_MAX_RETRIES` (1, hard-capped),
+`QUALITY_GATES_LLM_MAX_RETRIES` (1, hard-capped; 0 disables retries),
 `QUALITY_GATES_LLM_HTTP_ALLOWLIST` (comma-separated hosts/CIDRs for plain
 `http://`; default office range plus loopback; `https://` always TLS-verified).
 `QUALITY_GATES_LLM_EXCLUDE_PATTERNS` (optional comma-separated repo-relative

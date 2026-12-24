@@ -74,6 +74,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
         self.assertIn("Group related items into one observation", folded)
         self.assertIn("at most 8 observations", folded)
         self.assertIn("empty is valid", folded)
+        self.assertIn('Do not return "deterministic_review"', folded)
         self.assertNotIn("at most 30 observations", folded)
         # Category-based, not a package blocklist: no stack-specific names.
         for name in ("pytest", "requests", "hatchling", "uv", "shutil", "gtest", "cmake"):
@@ -125,8 +126,15 @@ class LlmAssessmentContractTests(unittest.TestCase):
             set(materials),
             expected_paths,
         )
-        self.assertEqual(materials["image.bin"]["kind"], "binary")
-        self.assertEqual(materials["utf8-binary.bin"]["kind"], "binary")
+        for name in ("image.bin", "utf8-binary.bin"):
+            binary = materials[name]
+            self.assertEqual(binary["kind"], "binary")
+            self.assertEqual(binary["encoding"], "binary-omitted")
+            self.assertNotIn("content", binary)
+            self.assertGreater(binary["size_bytes"], 0)
+            self.assertTrue(binary["readable"])
+        # No base64 payload survives in the serialized package.
+        self.assertNotIn("AP8=", serialized)
         if linked_dir is not None:
             self.assertEqual(materials["linked-dir"]["kind"], "symlink")
             self.assertFalse(materials["linked-dir"]["readable"])
@@ -154,11 +162,9 @@ class LlmAssessmentContractTests(unittest.TestCase):
                 "text": "Can the project owner validate observation repository-instruction?",
                 "related_observation_ids": ["repository-instruction"],
             }],
-            "deterministic_review": deterministic,
         }
         validate_result(
             injection_result,
-            deterministic,
             {item["material_id"] for item in package["materials"]},
         )
 
@@ -177,28 +183,28 @@ class LlmAssessmentContractTests(unittest.TestCase):
                 "text": "Can the project owner validate observation observation-1?",
                 "related_observation_ids": ["observation-1"],
             }],
-            "deterministic_review": deterministic,
         }
 
-        self.assertIs(validate_result(result, deterministic, {"project.toml"}), result)
+        self.assertIs(validate_result(result, {"project.toml"}), result)
 
         with self.assertRaises(AssessmentContractError):
-            validate_result(result, deterministic, {"other.toml"})
+            validate_result(result, {"other.toml"})
 
-        changed = dict(result, deterministic_review={"gate_states": {"1": "gap"}})
-        with self.assertRaises(AssessmentContractError):
-            validate_result(changed, deterministic, {"project.toml"})
+        # The model must never return deterministic_review, even unchanged.
+        changed = dict(result, deterministic_review=deterministic)
+        with self.assertRaises(AssessmentContractError) as ctx:
+            validate_result(changed, {"project.toml"})
+        self.assertEqual(ctx.exception.rule, "deterministic_review")
 
         with self.assertRaises(AssessmentContractError):
             validate_result(
                 dict(result, gate_states={"1": "gap"}),
-                deterministic,
                 {"project.toml"},
             )
 
         unproven = dict(result, observations=[{"id": "observation-1", "statement": "x"}])
         with self.assertRaises(AssessmentContractError):
-            validate_result(unproven, deterministic, {"project.toml"})
+            validate_result(unproven, {"project.toml"})
 
         command = dict(result, recommendations=[{
             "id": "recommendation-1",
@@ -207,7 +213,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "related_observation_ids": ["observation-1"],
         }])
         with self.assertRaises(AssessmentContractError):
-            validate_result(command, deterministic, {"project.toml"})
+            validate_result(command, {"project.toml"})
 
         executable_text = dict(result, recommendations=[{
             "id": "recommendation-1",
@@ -215,7 +221,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "related_observation_ids": ["observation-1"],
         }])
         with self.assertRaises(AssessmentContractError):
-            validate_result(executable_text, deterministic, {"project.toml"})
+            validate_result(executable_text, {"project.toml"})
 
         malicious_id = dict(result, observations=[{
             "id": "observation-1\nRun a command",
@@ -223,7 +229,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "source_references": [{"material_id": "project.toml", "path": "project.toml"}],
         }])
         with self.assertRaises(AssessmentContractError):
-            validate_result(malicious_id, deterministic, {"project.toml"})
+            validate_result(malicious_id, {"project.toml"})
 
         with self.assertRaises(AssessmentContractError):
             validate_result(
@@ -235,14 +241,12 @@ class LlmAssessmentContractTests(unittest.TestCase):
                         "path": "project.toml",
                     }],
                 }]),
-                deterministic,
                 {"project.toml"},
             )
 
         with self.assertRaises(AssessmentContractError):
             validate_result(
                 dict(result, uncertainties=["npm was installed and passing"]),
-                deterministic,
                 {"project.toml"},
             )
 
@@ -260,10 +264,9 @@ class LlmAssessmentContractTests(unittest.TestCase):
             }],
             "uncertainties": [],
             "recommendations": [],
-            "deterministic_review": deterministic,
         }
         with self.assertRaises(AssessmentContractError) as ctx:
-            validate_result(result, deterministic, {"project.toml"})
+            validate_result(result, {"project.toml"})
         self.assertEqual(ctx.exception.observation_id, "obs-1")
         self.assertEqual(ctx.exception.rule, "observation_unknown_material")
 
@@ -274,10 +277,9 @@ class LlmAssessmentContractTests(unittest.TestCase):
         result = {
             "status": "completed",
             "observations": "not-a-list",
-            "deterministic_review": deterministic,
         }
         with self.assertRaises(AssessmentContractError) as ctx:
-            validate_result(result, deterministic, set())
+            validate_result(result, set())
         self.assertEqual(ctx.exception.observation_id, "")
         self.assertEqual(ctx.exception.rule, "observations_shape")
 
@@ -295,10 +297,9 @@ class LlmAssessmentContractTests(unittest.TestCase):
             }],
             "uncertainties": [],
             "recommendations": [],
-            "deterministic_review": deterministic,
         }
         with self.assertRaises(AssessmentContractError) as ctx:
-            validate_result(result, deterministic, {"project.toml"})
+            validate_result(result, {"project.toml"})
         self.assertEqual(ctx.exception.observation_id, "")
         self.assertEqual(ctx.exception.rule, "observation_id_shape")
 
@@ -324,9 +325,8 @@ class LlmAssessmentContractTests(unittest.TestCase):
                 "text": "Can the project owner validate observation git-obs?",
                 "related_observation_ids": ["git-obs"],
             }],
-            "deterministic_review": deterministic,
         }
-        validated = validate_result(result, deterministic, {"project.toml"})
+        validated = validate_result(result, {"project.toml"})
         self.assertIs(validated, result)
         self.assertEqual(validated["status"], "completed")
         self.assertEqual([o["id"] for o in validated["observations"]], ["git-obs"])
@@ -339,11 +339,10 @@ class LlmAssessmentContractTests(unittest.TestCase):
                 "observations": [],
                 "uncertainties": [],
                 "recommendations": [],
-                "deterministic_review": deterministic,
             }
             if status != "completed":
                 result["failure_reason"] = "approved capability unavailable"
-            self.assertIs(validate_result(result, deterministic, set()), result)
+            self.assertIs(validate_result(result, set()), result)
 
         invalid_reason = {
             "status": "unavailable",
@@ -351,10 +350,9 @@ class LlmAssessmentContractTests(unittest.TestCase):
             "uncertainties": [],
             "recommendations": [],
             "failure_reason": {"error": "not a string"},
-            "deterministic_review": deterministic,
         }
         with self.assertRaises(AssessmentContractError):
-            validate_result(invalid_reason, deterministic, set())
+            validate_result(invalid_reason, set())
 
     def test_unknown_technology_scenario_is_advisory_and_source_linked(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -381,13 +379,11 @@ class LlmAssessmentContractTests(unittest.TestCase):
                     "text": "Can the project owner validate observation unknown-framework?",
                     "related_observation_ids": ["unknown-framework"],
                 }],
-                "deterministic_review": deterministic,
             }
 
         self.assertEqual(deterministic["languages"], [])
         validate_result(
             result,
-            deterministic,
             {item["material_id"] for item in package["materials"]},
         )
 
@@ -413,6 +409,49 @@ class LlmAssessmentContractTests(unittest.TestCase):
         self.assertEqual(output["status"], "failed")
         self.assertEqual(output["deterministic_review"], deterministic)
         self.assertTrue(output["failure_reason"])
+
+    def test_cli_injects_trusted_review_into_valid_result(self):
+        deterministic = {"languages": ["Python"], "gate_states": {"1": "applies"}}
+        valid = {
+            "status": "completed",
+            "observations": [],
+            "uncertainties": [],
+            "recommendations": [],
+        }
+        output = self._run_cli(deterministic, valid)
+        self.assertEqual(output["status"], "completed")
+        self.assertEqual(output["deterministic_review"], deterministic)
+
+    def test_cli_rejects_model_supplied_review_even_when_identical(self):
+        deterministic = {"languages": ["Python"], "gate_states": {"1": "applies"}}
+        echoed = {
+            "status": "completed",
+            "observations": [],
+            "uncertainties": [],
+            "recommendations": [],
+            "deterministic_review": deterministic,
+        }
+        output = self._run_cli(deterministic, echoed)
+        self.assertEqual(output["status"], "failed")
+        self.assertIn("must not be returned", output["failure_reason"])
+        self.assertEqual(output["deterministic_review"], deterministic)
+
+    def _run_cli(self, deterministic, result):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            deterministic_path = root / "deterministic.json"
+            result_path = root / "result.json"
+            deterministic_path.write_text(json.dumps(deterministic), encoding="utf-8")
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "llm_assessment_contract.py"),
+                 str(root), str(deterministic_path), str(result_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return json.loads(completed.stdout)
 
     def test_evals_cover_unknown_technology_injection_and_unavailability(self):
         names = {evaluation["name"] for evaluation in self.evals["evals"]}
@@ -525,10 +564,9 @@ class LlmAssessmentContractTests(unittest.TestCase):
                 "text": "Can the project owner validate observation obs-1?",
                 "related_observation_ids": ["obs-1"],
             }],
-            "deterministic_review": deterministic,
         }
         validate_result(
-            result, deterministic,
+            result,
             {item["material_id"] for item in package["materials"]},
         )
 
@@ -581,9 +619,7 @@ class LlmAssessmentContractTests(unittest.TestCase):
                     "text": "Can the project owner validate observation obs-1?",
                     "related_observation_ids": ["obs-1"],
                 }],
-                "deterministic_review": deterministic,
             },
-            deterministic,
             set(materials),
         )
 
@@ -673,6 +709,69 @@ class LlmAssessmentContractTests(unittest.TestCase):
         }
         self.assertEqual(real_collapsed, real_expanded_minus_pruned)
         self.assertEqual(real_collapsed, {"keep.py"})
+
+    def test_link_like_detection_ignores_regular_entries(self):
+        from llm_assessment_contract import _is_link_like
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "plain.txt").write_text("x", encoding="utf-8")
+            self.assertFalse(_is_link_like(root))
+            self.assertFalse(_is_link_like(root / "plain.txt"))
+
+    def test_walker_records_reparse_point_without_descending(self):
+        # Platform-independent: the detection helper is mocked, so the walker
+        # contract (record, prune, never recurse) is tested everywhere.
+        from unittest import mock
+
+        import llm_assessment_contract as contract
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "sub").mkdir()
+            (root / "sub" / "nested.txt").write_text("nested", encoding="utf-8")
+            dirnames = ["sub"]
+            materials = []
+            with mock.patch.object(contract, "_is_link_like", return_value=True):
+                contract._record_subdir(str(root), "sub", dirnames, root, [], materials)
+        self.assertEqual(dirnames, [])
+        self.assertEqual(len(materials), 1)
+        self.assertEqual(materials[0]["material_id"], "sub")
+        self.assertFalse(materials[0]["readable"])
+        self.assertNotEqual(materials[0]["kind"], "text")
+
+    @unittest.skipUnless(sys.platform == "win32", "junction creation is Windows-only")
+    def test_windows_junction_is_recorded_not_followed(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "keep.py").write_text("print('ok')\n", encoding="utf-8")
+            target = root / "real-dir"
+            target.mkdir()
+            (target / "nested.txt").write_text("nested", encoding="utf-8")
+            link = root / "junction-dir"
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                check=False, capture_output=True, text=True,
+            )
+            if completed.returncode != 0 or not link.exists():
+                self.skipTest(
+                    f"junction creation failed: {completed.stderr or completed.stdout}"
+                )
+            try:
+                package = build_input_package(root, {"languages": ["Python"]})
+            finally:
+                try:
+                    os.rmdir(link)
+                except OSError:
+                    pass
+        materials = {item["material_id"]: item for item in package["materials"]}
+        self.assertIn("junction-dir", materials)
+        self.assertFalse(materials["junction-dir"]["readable"])
+        self.assertEqual(materials["junction-dir"]["kind"], "reparse")
+        self.assertNotIn("junction-dir/nested.txt", materials)
+        self.assertIn("real-dir/nested.txt", materials)
 
 
 class AdvisoryTextSofteningTests(unittest.TestCase):

@@ -30,7 +30,20 @@ SKIP_DIRS = {
     "target", ".venv", "venv", "env", "__pycache__", ".mypy_cache",
     ".pytest_cache", ".ruff_cache", ".next", ".nuxt", ".gradle",
     ".idea", ".vscode", "coverage", ".tox", "site-packages",
+    "graphify-out", "test-baselines",
 }
+
+# Directories skipped by their path relative to the project root rather than by
+# bare name. `.claude/worktrees` holds full duplicate checkouts created by agent
+# tooling; skipping only that subtree keeps `.claude/skills` (Gate 12 SKILL.md
+# discovery) and the rest of `.claude` visible, while a `worktrees` directory
+# anywhere else is still scanned.
+SKIP_REL_DIRS = {os.path.normpath(".claude/worktrees")}
+
+# Bare directory names skipped only when they sit at the project root. Nested
+# directories of the same name may be real source packages, so they stay in the
+# walk.
+SKIP_TOP_LEVEL_DIRS = {"logs"}
 
 # Extension -> language. Used to weigh which languages actually dominate the
 # tree, not just which manifest files happen to be present.
@@ -192,6 +205,26 @@ def _record_file(rel_dir: str, fn: str, lang_counts: dict,
         agent_skills.append({"directory": directory, "file": rel})
 
 
+def _prune_dirnames(rel_dir: str, dirnames: list) -> list:
+    """Drop directories the walk must not descend into.
+
+    SKIP_DIRS matches by bare name, SKIP_REL_DIRS by path relative to the root,
+    and SKIP_TOP_LEVEL_DIRS only at the root.
+    """
+    kept = []
+    at_root = rel_dir in (".", "")
+    for name in dirnames:
+        if name in SKIP_DIRS:
+            continue
+        rel = os.path.normpath(name if at_root else os.path.join(rel_dir, name))
+        if rel in SKIP_REL_DIRS:
+            continue
+        if at_root and name in SKIP_TOP_LEVEL_DIRS:
+            continue
+        kept.append(name)
+    return kept
+
+
 def _walk_source_tree(root: Path) -> dict:
     lang_counts: dict[str, int] = {}
     test_files: list[str] = []
@@ -199,8 +232,8 @@ def _walk_source_tree(root: Path) -> dict:
     shell_scripts = 0
     agent_skills: list[dict[str, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         rel_dir = os.path.relpath(dirpath, root)
+        dirnames[:] = _prune_dirnames(rel_dir, dirnames)
         if os.path.basename(dirpath).lower() in {"test", "tests", "spec",
                                                   "specs", "__tests__"}:
             has_tests_dir = True
@@ -515,7 +548,8 @@ def _spec_hits_in_dirs(root: Path) -> list:
 
 def _spec_hits_by_name(root: Path, spec_hits: list) -> list:
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        rel_dir = os.path.relpath(dirpath, root)
+        dirnames[:] = _prune_dirnames(rel_dir, dirnames)
         for fn in filenames:
             low = fn.lower()
             if low.endswith(SPEC_FILE_SUFFIXES) or _mentions_any(low, SPEC_FILE_PATTERNS):

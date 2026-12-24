@@ -5,7 +5,8 @@ Parses quality-gates quarantine envelopes and prints a structured human
 summary WITHOUT dumping the deterministic_review echo bulk:
 
   1. violation summary (rule + observation id, in plain language)
-  2. echo verdict (present/absent, byte size, sha prefix for comparison)
+  2. echo verdict (absent is clean; present is a contract violation, with
+     byte size and whether it matched the trusted review)
   3. offending strings (the failing observation / uncertainties)
   4. inventory (all observation ids, uncertainty count, recommendations)
 
@@ -46,7 +47,8 @@ RULE_GUIDE = {
         "an observation cites a material_id not in the input package"
     ),
     "deterministic_review": (
-        "the echoed deterministic review differs from the sent evidence"
+        "the model returned deterministic_review, which it must not; the "
+        "caller injects the trusted copy locally"
     ),
     "uncertainty_text": (
         "an uncertainty string tripped the advisory-text rule "
@@ -93,13 +95,26 @@ def _load_candidate(envelope: dict) -> dict | None:
     return candidate
 
 
-def _print_echo(candidate: dict) -> None:
+def _print_echo(candidate: dict, summary: object) -> None:
+    identical = summary.get("identical") if isinstance(summary, dict) else None
+    if "deterministic_review" not in candidate:
+        print("echo         : absent (clean — the model must not return it)")
+        return
     echo = candidate.get("deterministic_review")
-    if isinstance(echo, dict):
-        echo_bytes = len(json.dumps(echo, sort_keys=True).encode("utf-8"))
-        print(f"echo         : deterministic_review present, {echo_bytes} bytes (bulk — not dumped)")
+    if not isinstance(echo, dict):
+        print("echo         : VIOLATION — deterministic_review returned but not an object")
+        return
+    echo_bytes = len(json.dumps(echo, sort_keys=True).encode("utf-8"))
+    if identical is True:
+        verdict = "identical to the trusted review"
+    elif identical is False:
+        verdict = "DIFFERS from the trusted review"
     else:
-        print("echo         : deterministic_review MISSING or not an object")
+        verdict = "identity not recorded"
+    print(
+        f"echo         : VIOLATION — deterministic_review returned, "
+        f"{echo_bytes} bytes, {verdict} (bulk — not dumped)"
+    )
 
 
 def _print_observations(candidate: dict, obs_id: str) -> None:
@@ -167,7 +182,7 @@ def summarize(path: Path, show_full: bool = False) -> int:
     candidate = _load_candidate(envelope)
     if candidate is None:
         return 0
-    _print_echo(candidate)
+    _print_echo(candidate, envelope.get("echo"))
     _print_observations(candidate, obs_id)
     _print_uncertainties(candidate, rule, obs_id)
     _print_tail(candidate, show_full)

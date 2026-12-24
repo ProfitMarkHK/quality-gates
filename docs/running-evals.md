@@ -171,6 +171,78 @@ runs. Scoring stays human: the index lists every run's output dir,
 assessment status, reasons, quarantine files, and the eval's expectations;
 read the output dirs and score them.
 
+### Baseline arm cache (opt-in)
+
+By default both arms run every time. `--baseline-cache` reuses a previously
+completed baseline (`without`) session when nothing it depends on changed. The
+cache key hashes all of:
+
+- the baseline skill tree content (path + bytes, order-independent)
+- the model id
+- the exact prompt text
+- the fixture id plus a content hash of the fixture input tree
+- the OpenCode version string from `opencode --version`
+
+Any change in any component is a miss. The isolated-config mode is part of the
+key as well, so a baseline is never reused across measurement modes. Only
+sessions that exited clean are
+stored, entries expire after `--baseline-cache-ttl-hours` (default 168), and an
+unreadable OpenCode version disables caching for that run. Entries live in a
+user-level cache directory outside the repository (override with
+`--baseline-cache-dir`) and hold the run's artifacts plus a metadata JSON with
+the key components and a created-at timestamp. Writes are atomic (a temp dir,
+then a rename); a corrupt or partial entry is a miss, never a crash.
+`--refresh-baseline` re-runs the arm and overwrites the entry.
+
+On a hit, `INDEX.md` marks the arm `baseline: cached (created <timestamp>, key
+<short hash>)`, its tokens are labelled cached, and they are excluded from this
+invocation's `Token totals` (they are totalled on a separate cached line)
+so a cache hit never overstates spend. Use full both-arm runs without the
+cache for merge and release comparisons.
+
+### Isolated eval config (opt-in)
+
+`--isolated-config` runs each eval subprocess with a minimal OpenCode
+configuration. The inline config (`OPENCODE_CONFIG_CONTENT`, with project
+config disabled) is merged into the operator's config rather than replacing
+it, so by itself it cannot remove ambient instructions. To strip them, the
+subprocess's global config directory is redirected to an empty directory
+under the run output (`OPENCODE_CONFIG_DIR`), which removes the global
+`AGENTS.md` and any `instructions` listed in the operator's
+`opencode.jsonc`, and `CLAUDE.md` discovery is disabled. Auth lives in the
+data directory, not the config directory, so credentials keep working;
+providers or models defined only in the operator's config are not available
+to isolated runs. The operator's real OpenCode config files are never
+modified. Isolated subprocesses run with `--standalone` (a private server),
+because the background service keeps the config it was started with and
+ignores the inline one. MCP, skill and plugin use is denied by policy,
+because those overlays merge too. Fixture sessions keep file and shell tools
+plus the skill under test; the shim's model call uses a tool-less agent.
+Instruction files that belong to the fixture project are part of the task and
+are not stripped. `INDEX.md` records whether isolated config was used so
+token lines stay comparable between runs. The effect is to be measured by
+comparing `INDEX.md` token lines with and without the flag; no savings are
+claimed here.
+
+### Token accounting in INDEX.md
+
+Each fixture session's `transcript-raw.txt` is parsed for `step_finish`
+events, and the token counts those events report are written per session
+into `INDEX.md` -- input, output, reasoning, cache read, cache write -- with
+totals across the sessions that reported usage. A transcript with no
+`step_finish` usage (or none at all) is reported as unavailable, never as
+zero.
+
+For the live suite, `INDEX.md` records how many model calls the shim made
+for each eval and the measured tokens summed over those agent sessions.
+
+The local shim returns the same measured usage in its chat-completions
+`usage` object, folding cached input into `prompt_tokens` and reasoning into
+`completion_tokens` so `total_tokens` stays their sum. When the model call's
+JSON output carries no usage, the shim falls back to the previous bytes/4
+estimate and labels the response with `"usage_estimated": true`, so an
+estimate is never mistaken for a measurement.
+
 Known limitation, stated after a real incident: fixture sessions run with
 `--auto` and no OpenCode sandbox confines them to a directory — prompts
 alone did not stop two sessions from wandering to the skill's home

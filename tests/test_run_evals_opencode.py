@@ -107,6 +107,66 @@ class AgentTextExtractionTests(unittest.TestCase):
         self.assertEqual(self.mod.extract_agent_text(stdout), "ok")
 
 
+STEP_FINISH = (
+    '{"type":"step_finish","timestamp":1797232682015,"sessionID":"ses_x",'
+    '"part":{"id":"prt_x","messageID":"msg_x","type":"step-finish",'
+    '"reason":"stop","cost":0,"tokens":{"input":17636,"output":20,'
+    '"reasoning":0,"cache":{"read":640,"write":0}}}}'
+)
+
+
+class SessionTokenParsingTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_sums_real_step_finish_events(self):
+        lines = [
+            '{"type":"step_start","part":{}}',
+            '{"type":"text","part":{"text":"hello"}}',
+            STEP_FINISH,
+            '{"type":"step_finish","part":{"tokens":{"input":100,"output":5,'
+            '"reasoning":2,"cache":{"read":30,"write":3}}}}',
+        ]
+        tokens = self.mod.parse_session_tokens("\n".join(lines))
+        self.assertEqual(tokens["input"], 17736)
+        self.assertEqual(tokens["output"], 25)
+        self.assertEqual(tokens["reasoning"], 2)
+        self.assertEqual(tokens["cache_read"], 670)
+        self.assertEqual(tokens["cache_write"], 3)
+        self.assertEqual(tokens["steps"], 2)
+
+    def test_tolerates_malformed_lines_and_missing_fields(self):
+        lines = [
+            "not json at all",
+            "[1, 2]",
+            "null",
+            '{"type":"step_finish","part":{"tokens":{"input":7}}}',
+            '{"type":"step_finish","part":{}}',
+            '{"type":"step_finish"}',
+        ]
+        tokens = self.mod.parse_session_tokens("\n".join(lines))
+        self.assertEqual(tokens["input"], 7)
+        self.assertEqual(tokens["output"], 0)
+        self.assertEqual(tokens["reasoning"], 0)
+        self.assertEqual(tokens["cache_read"], 0)
+        self.assertEqual(tokens["cache_write"], 0)
+        self.assertEqual(tokens["steps"], 1)
+
+    def test_no_step_finish_usage_is_unavailable_not_zero(self):
+        self.assertIsNone(self.mod.parse_session_tokens(""))
+        self.assertIsNone(self.mod.parse_session_tokens(
+            '{"type":"text","part":{"text":"only text"}}'))
+        self.assertIsNone(self.mod.parse_session_tokens(
+            '{"type":"step_finish","part":{"tokens":"nope"}}'))
+
+    def test_missing_transcript_file_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "transcript-raw.txt"
+            self.assertIsNone(self.mod.transcript_tokens(transcript))
+            transcript.write_text(STEP_FINISH, encoding="utf-8")
+            self.assertEqual(self.mod.transcript_tokens(transcript)["input"], 17636)
+
+
 class EnvIsolationTests(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
@@ -304,6 +364,81 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(parsed["input_tokens"], 4)
 
 
+class ShimUsageTests(unittest.TestCase):
+    """Real step_finish usage, the labelled fallback, and failure statuses."""
+
+    def setUp(self):
+        self.mod = load_module()
+
+    def _proc(self, stdout="", stderr="", returncode=0):
+        return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def _post(self, proc):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "sessions"
+            session_dir.mkdir()
+            server = self.mod.start_shim("m", session_dir, 30)
+            try:
+                port = server.server_address[1]
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps({"model": "m", "messages": [
+                        {"role": "user", "content": "hi"}]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with mock.patch.object(self.mod, "run_opencode_cli",
+                                       return_value=proc):
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            return response.status, json.loads(response.read())
+                    except urllib.error.HTTPError as response:
+                        return response.code, json.loads(response.read())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_chat_completion_reports_step_finish_usage(self):
+        stdout = "\n".join([
+            '{"type":"text","part":{"text":"PONG"}}',
+            '{"type":"step_finish","part":{"tokens":{"input":100,"output":5,'
+            '"reasoning":2,"cache":{"read":30,"write":3}}}}',
+        ])
+        status, body = self._post(self._proc(stdout=stdout))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "PONG")
+        self.assertEqual(body["usage"], {
+            "prompt_tokens": 133,
+            "completion_tokens": 7,
+            "total_tokens": 140,
+        })
+
+    def test_chat_completion_labels_the_estimate_when_usage_is_absent(self):
+        status, body = self._post(self._proc(
+            stdout='{"type":"text","part":{"text":"PONG"}}'))
+        self.assertEqual(status, 200)
+        usage = body["usage"]
+        self.assertTrue(usage["usage_estimated"])
+        self.assertIn("prompt_tokens", usage)
+        self.assertIn("completion_tokens", usage)
+        self.assertIn("total_tokens", usage)
+
+    def test_quota_failure_is_402_not_a_retryable_500(self):
+        status, body = self._post(self._proc(
+            stderr="error: insufficient credits on this account", returncode=1))
+        self.assertEqual(status, 402)
+        self.assertIn("insufficient credits", body["error"]["message"])
+
+    def test_auth_failure_is_401(self):
+        status, _ = self._post(self._proc(
+            stderr="Error: invalid api key", returncode=1))
+        self.assertEqual(status, 401)
+
+    def test_other_failures_stay_500(self):
+        status, _ = self._post(self._proc(
+            stderr="connection reset by peer", returncode=1))
+        self.assertEqual(status, 500)
+
+
 class LiveSuiteShimBindingTests(unittest.TestCase):
     """Pins the per-eval session directory: one shim per eval, in its own dir.
 
@@ -358,6 +493,71 @@ class LiveSuiteShimBindingTests(unittest.TestCase):
             server.server_close.assert_called_once()
 
 
+class ShimUsageLogTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def _handler(self, log):
+        Bound = type("BoundShimHandler", (self.mod.ShimHandler,), {
+            "model": "m", "session_cwd": ".", "timeout": 5, "usage_log": log,
+        })
+        return Bound.__new__(Bound)
+
+    def test_run_model_records_each_calls_measured_tokens(self):
+        step = json.dumps({"type": "step_finish", "part": {"tokens": {
+            "input": 10, "output": 2, "reasoning": 1,
+            "cache": {"read": 4, "write": 0}}}})
+        ok = mock.Mock(returncode=0, stderr="", stdout=step + "\n")
+        bare = mock.Mock(returncode=0, stderr="", stdout="not json\n")
+        failed = mock.Mock(returncode=1, stderr="boom", stdout=step + "\n")
+        log = []
+        handler = self._handler(log)
+        with mock.patch.object(self.mod, "run_opencode_cli",
+                               side_effect=[ok, bare, failed]):
+            handler._run_model("a")
+            handler._run_model("b")
+            with self.assertRaises(self.mod.ModelCallError):
+                handler._run_model("c")
+        self.assertEqual(len(log), 3)
+        self.assertIsNone(log[1])
+        totals = self.mod.shim_usage_totals(log)
+        self.assertEqual(totals["input"], 20)
+        self.assertEqual(totals["cache_read"], 8)
+        self.assertEqual(totals["steps"], 2)
+
+    def test_totals_are_unavailable_when_no_call_reported_usage(self):
+        self.assertIsNone(self.mod.shim_usage_totals([]))
+        self.assertIsNone(self.mod.shim_usage_totals([None, None]))
+
+    def test_start_shim_binds_a_fresh_usage_log(self):
+        first = self.mod.start_shim("m", Path("."), 5)
+        second = self.mod.start_shim("m", Path("."), 5)
+        try:
+            self.assertEqual(first.RequestHandlerClass.usage_log, [])
+            self.assertIsNot(first.RequestHandlerClass.usage_log,
+                             second.RequestHandlerClass.usage_log)
+        finally:
+            for server in (first, second):
+                server.shutdown()
+                server.server_close()
+
+    def test_index_shows_live_shim_calls_and_measured_tokens(self):
+        runs = [{
+            "eval": 6, "dir": Path("/tmp/run6"), "seam_exit": 0,
+            "result": {"result": {"status": "completed"}},
+            "quarantine": [], "shim_calls": 2,
+            "tokens": {"input": 20, "output": 4, "reasoning": 2,
+                       "cache_read": 8, "cache_write": 0, "steps": 2},
+            "expectations": ["x"],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            text = self.mod.write_index(Path(tmp), runs).read_text(encoding="utf-8")
+        self.assertIn("- Shim model calls: 2", text)
+        self.assertIn("input 20", text)
+        self.assertIn("cache read 8", text)
+        self.assertIn("## Token totals", text)
+
+
 class IndexWritingTests(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
@@ -406,6 +606,41 @@ class IndexWritingTests(unittest.TestCase):
             index = self.mod.write_index(Path(tmp), runs)
             text = index.read_text(encoding="utf-8")
         self.assertIn("Seam exit: 2 (result did not parse)", text)
+
+    def test_index_reports_measured_tokens_and_totals(self):
+        runs = [{
+            "eval": 0, "condition": "with", "dir": Path("/tmp/run0"),
+            "ok": True,
+            "tokens": {"input": 100, "output": 10, "reasoning": 1,
+                       "cache_read": 20, "cache_write": 2, "steps": 1},
+            "expectations": ["Something."],
+        }, {
+            "eval": 1, "condition": "with", "dir": Path("/tmp/run1"),
+            "ok": True,
+            "tokens": {"input": 5, "output": 4, "reasoning": 0,
+                       "cache_read": 0, "cache_write": 0, "steps": 1},
+            "expectations": ["Something."],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            index = self.mod.write_index(Path(tmp), runs)
+            text = index.read_text(encoding="utf-8")
+        self.assertIn(
+            "Tokens (measured from step_finish events): input 100, output 10, "
+            "reasoning 1, cache read 20, cache write 2", text)
+        self.assertIn("Sessions with step_finish usage: 2", text)
+        self.assertIn("Total: input 105, output 14, reasoning 1, "
+                      "cache read 20, cache write 2", text)
+
+    def test_index_marks_unavailable_tokens_and_skips_them_in_totals(self):
+        runs = [{
+            "eval": 2, "condition": "with", "dir": Path("/tmp/run2"),
+            "ok": True, "tokens": None, "expectations": ["Something."],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            index = self.mod.write_index(Path(tmp), runs)
+            text = index.read_text(encoding="utf-8")
+        self.assertIn("Tokens: unavailable", text)
+        self.assertNotIn("## Token totals", text)
 
 
 class PreflightTests(unittest.TestCase):
@@ -578,6 +813,25 @@ class InfraFailureDetectionTests(unittest.TestCase):
         ]))
 
 
+class FailureClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_quota_and_billing_exhaustion_is_402(self):
+        for text in ("Insufficient credits", "quota exceeded",
+                     "billing error: payment required"):
+            self.assertEqual(self.mod.classify_opencode_failure(text), 402, text)
+
+    def test_authentication_problems_are_401(self):
+        for text in ("401 Unauthorized", "invalid api key",
+                     "authentication failed", "permission denied"):
+            self.assertEqual(self.mod.classify_opencode_failure(text), 401, text)
+
+    def test_everything_else_stays_500(self):
+        for text in ("", "connection reset", "rate limit exceeded", "boom"):
+            self.assertEqual(self.mod.classify_opencode_failure(text), 500, text)
+
+
 class SessionFailureTests(unittest.TestCase):
     """Stub `opencode` variants drive the failure paths hermetically."""
 
@@ -718,6 +972,461 @@ class SessionFailureTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
         self.assertIn("no text", body["error"]["message"])
+
+
+class FileTreeHashTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_entry_hash_is_order_independent_and_content_sensitive(self):
+        entries = [("b.txt", b"2"), ("a.txt", b"1")]
+        reordered = [("a.txt", b"1"), ("b.txt", b"2")]
+        self.assertEqual(
+            self.mod.hash_file_entries(entries),
+            self.mod.hash_file_entries(reordered),
+        )
+        self.assertNotEqual(
+            self.mod.hash_file_entries(entries),
+            self.mod.hash_file_entries([("a.txt", b"2"), ("b.txt", b"2")]),
+        )
+        self.assertNotEqual(
+            self.mod.hash_file_entries(entries),
+            self.mod.hash_file_entries([("c.txt", b"1"), ("b.txt", b"2")]),
+        )
+
+    def test_tree_hash_covers_paths_and_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            (root / "a.txt").write_text("one", encoding="utf-8")
+            (root / "sub" / "b.txt").write_text("two", encoding="utf-8")
+            first = self.mod.file_tree_hash(root)
+            (root / "sub" / "b.txt").write_text("changed", encoding="utf-8")
+            second = self.mod.file_tree_hash(root)
+        self.assertNotEqual(first, second)
+
+
+class BaselineCacheKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def _components(
+        self, skill, fixture, model="m", prompt="prompt", fixture_id=0,
+        version="2.6.7", isolated=False,
+    ):
+        return self.mod.baseline_cache_components(
+            skill, model, prompt, fixture_id, fixture, version, isolated=isolated,
+        )
+
+    def test_every_component_changes_the_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = root / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("skill", encoding="utf-8")
+            fixture = root / "fixture"
+            fixture.mkdir()
+            (fixture / "input.txt").write_text("input", encoding="utf-8")
+            base = self._components(skill, fixture)
+            key = self.mod.cache_key(base)
+
+            other_skill = root / "skill2"
+            other_skill.mkdir()
+            (other_skill / "SKILL.md").write_text("other", encoding="utf-8")
+            other_fixture = root / "fixture2"
+            other_fixture.mkdir()
+            (other_fixture / "input.txt").write_text("other", encoding="utf-8")
+
+            variants = [
+                self._components(other_skill, fixture),
+                self._components(skill, other_fixture),
+                self._components(skill, fixture, model="other"),
+                self._components(skill, fixture, prompt="other prompt"),
+                self._components(skill, fixture, fixture_id=1),
+                self._components(skill, fixture, version="9.9.9"),
+                self._components(skill, fixture, isolated=True),
+            ]
+            for variant in variants:
+                self.assertNotEqual(key, self.mod.cache_key(variant), variant)
+
+    def test_key_is_stable_for_equal_components(self):
+        components = {"model": "m", "fixture_id": 0}
+        self.assertEqual(
+            self.mod.cache_key(components), self.mod.cache_key(dict(components)),
+        )
+
+
+class BaselineCacheEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def _store(self, root, now=1000.0, components=None):
+        components = components or {"model": "m", "fixture_id": 0}
+        key = self.mod.cache_key(components)
+        source = root / "source"
+        source.mkdir(exist_ok=True)
+        (source / "transcript-raw.txt").write_text(STEP_FINISH, encoding="utf-8")
+        self.mod.store_cache_entry(root / "cache", key, source, components, now)
+        return key
+
+    def test_hit_before_ttl_and_miss_after(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = self._store(root)
+            cache = root / "cache"
+            self.assertIsNotNone(
+                self.mod.load_cache_entry(cache, key, now=1001.0, ttl_hours=1)
+            )
+            self.assertIsNone(
+                self.mod.load_cache_entry(cache, key, now=1000.0 + 3601, ttl_hours=1)
+            )
+
+    def test_corrupt_or_partial_entries_are_a_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            key = "a" * 64
+            entry = cache / key
+            entry.mkdir(parents=True)
+            # Bad JSON.
+            (entry / "meta.json").write_text("{not json", encoding="utf-8")
+            self.assertIsNone(self.mod.load_cache_entry(cache, key, 0.0, 168))
+            # Valid metadata but no cached run.
+            metadata = {
+                "key": key,
+                "components": {"model": "m"},
+                "created_at": 0.0,
+            }
+            (entry / "meta.json").write_text(json.dumps(metadata), encoding="utf-8")
+            self.assertIsNone(self.mod.load_cache_entry(cache, key, 0.0, 168))
+            # Cached run present, but the metadata key does not match.
+            (entry / self.mod.CACHE_RUN_DIR).mkdir()
+            (entry / self.mod.CACHE_RUN_DIR / "x.txt").write_text("x", encoding="utf-8")
+            self.assertIsNone(self.mod.load_cache_entry(cache, "b" * 64, 0.0, 168))
+
+    def test_store_overwrites_atomically_and_leaves_no_temp_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            components = {"model": "m"}
+            key = self.mod.cache_key(components)
+            self._store(root, now=1000.0, components=components)
+            self._store(root, now=2000.0, components=components)
+            metadata = self.mod.load_cache_entry(root / "cache", key, 2001.0, 168)
+            leftovers = [
+                p.name for p in (root / "cache").iterdir()
+                if p.name.startswith((".tmp-", ".old-"))
+            ]
+        self.assertEqual(metadata["created_at"], 2000.0)
+        self.assertEqual(leftovers, [])
+
+    def test_restore_copies_the_cached_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = self._store(root)
+            target = root / "target"
+            self.mod.restore_cache_entry(root / "cache", key, target)
+            copied = (target / "transcript-raw.txt").read_text(encoding="utf-8")
+        self.assertEqual(copied, STEP_FINISH)
+
+
+class BaselineCacheRunTests(unittest.TestCase):
+    """run_fixtures_suite caching, with sessions and fixtures mocked."""
+
+    def setUp(self):
+        self.mod = load_module()
+        self.eval_def = {
+            "id": 0,
+            "prompt": "do it",
+            "files": ["py-service/py-service"],
+            "expectations": ["Something."],
+        }
+
+    def _run(self, out, cache, session, **kwargs):
+        out.mkdir(parents=True, exist_ok=True)
+        skill = out / "skill-with"
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill / "SKILL.md").write_text("skill", encoding="utf-8")
+        baseline = out / "baseline"
+        baseline.mkdir(parents=True, exist_ok=True)
+        (baseline / "SKILL.md").write_text("baseline", encoding="utf-8")
+
+        def fake_extract(name, dest):
+            project = Path(dest) / name
+            project.mkdir(parents=True, exist_ok=True)
+            (project / "input.txt").write_text("input", encoding="utf-8")
+            return project
+
+        with mock.patch.object(
+                self.mod, "copy_skill_tree", return_value=skill), \
+             mock.patch.object(
+                self.mod, "extract_baseline_skill", return_value=baseline), \
+             mock.patch.object(
+                self.mod, "extract_fixture", side_effect=fake_extract), \
+             mock.patch.object(
+                self.mod, "containment_ok", return_value=True), \
+             mock.patch.object(
+                self.mod, "run_opencode_session", side_effect=session), \
+             mock.patch.object(
+                self.mod, "opencode_version", return_value="2.6.7"):
+            return self.mod.run_fixtures_suite(
+                [self.eval_def], "m", skill, out, 5, "main",
+                baseline_cache=True, baseline_cache_dir=cache, **kwargs,
+            )
+
+    def _ok_session(self, calls):
+        def session(model, cwd, prompt, timeout, env=None):
+            calls.append(cwd)
+            raw = STEP_FINISH if len(calls) > 1 else (
+                '{"type":"step_finish","part":{"tokens":{"input":100}}}'
+            )
+            return True, "report", raw
+        return session
+
+    def test_second_run_reuses_the_cached_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            first_calls = []
+            self._run(root / "out1", cache, self._ok_session(first_calls))
+            second_calls = []
+            runs = self._run(root / "out2", cache, self._ok_session(second_calls))
+            cached_run = root / "out2" / "eval-0-without"
+            restored = (cached_run / "transcript-raw.txt").read_text(encoding="utf-8")
+        self.assertEqual(len(first_calls), 2)
+        self.assertEqual(len(second_calls), 1)
+        self.assertTrue(runs[1]["cached"])
+        self.assertEqual(restored, STEP_FINISH)
+
+    def test_failed_restore_reruns_and_rewrites_the_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            self._run(root / "out1", cache, self._ok_session([]))
+            prompts = []
+
+            def session(model, cwd, prompt, timeout, env=None):
+                prompts.append(prompt)
+                return True, "report", STEP_FINISH
+
+            with mock.patch.object(
+                    self.mod, "restore_cache_entry",
+                    side_effect=OSError("partial entry")):
+                runs = self._run(root / "out2", cache, session)
+            run_dir = root / "out2" / "eval-0-without"
+            prompt_file = (run_dir / "prompt.txt").read_text(encoding="utf-8")
+            transcript = (run_dir / "transcript-raw.txt").read_text(encoding="utf-8")
+        self.assertEqual(len(prompts), 2)  # with arm + re-run baseline arm
+        self.assertNotIn("cached", runs[1])
+        self.assertEqual(prompt_file, prompts[1])
+        self.assertIn("do it", prompt_file)
+        self.assertEqual(transcript, STEP_FINISH)
+
+    def test_ttl_expiry_reruns_the_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            self._run(root / "out1", cache, self._ok_session([]))
+            calls = []
+            runs = self._run(
+                root / "out2", cache, self._ok_session(calls),
+                baseline_cache_ttl_hours=0,
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("cached", runs[1])
+
+    def test_refresh_forces_a_rerun_and_overwrites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            self._run(root / "out1", cache, self._ok_session([]))
+            calls = []
+            runs = self._run(
+                root / "out2", cache, self._ok_session(calls),
+                refresh_baseline=True,
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("cached", runs[1])
+
+    def test_only_clean_sessions_are_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            outcomes = [
+                (True, "report", STEP_FINISH),
+                (False, "", "boom"),
+            ]
+
+            def failing_session(model, cwd, prompt, timeout, env=None):
+                return outcomes.pop(0)
+
+            self._run(root / "out1", cache, failing_session)
+            entries = list(cache.rglob("meta.json")) if cache.exists() else []
+            calls = []
+            self._run(root / "out2", cache, self._ok_session(calls))
+        self.assertEqual(entries, [])
+        self.assertEqual(len(calls), 2)
+
+    def test_index_labels_cached_baseline_and_excludes_it_from_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            self._run(root / "out1", cache, self._ok_session([]))
+            runs = self._run(root / "out2", cache, self._ok_session([]))
+            index = self.mod.write_index(root / "out2", runs)
+            text = index.read_text(encoding="utf-8")
+        self.assertIn("Baseline: cached (created ", text)
+        self.assertIn("key ", text)
+        self.assertIn("Isolated config: no", text)
+        self.assertIn("## Cached baseline tokens (excluded from Token totals)", text)
+        fresh_section = text.split("## Token totals", 1)[1].split("##", 1)[0]
+        cached_section = text.split("## Cached baseline tokens", 1)[1]
+        self.assertIn("input 17636", cached_section)
+        self.assertNotIn("input 17636", fresh_section)
+
+
+class IsolatedConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_fixture_config_strips_extras_and_keeps_the_skill_under_test(self):
+        config = self.mod.isolated_config("fixtures")
+        self.assertEqual(config["mcp"], {"servers": {}})
+        self.assertEqual(config["skills"], [])
+        self.assertEqual(config["instructions"], [])
+        self.assertEqual(config["plugins"], [])
+        policies = [
+            (p["action"], p["resource"], p["effect"]) for p in config["policies"]
+        ]
+        self.assertIn(("mcp.use", "*", "deny"), policies)
+        self.assertIn(("skill.use", "*", "deny"), policies)
+        self.assertIn(("plugin.use", "*", "deny"), policies)
+        self.assertIn(("skill.use", "quality-gates", "allow"), policies)
+        self.assertNotIn("agents", config)
+
+    def test_shim_config_uses_a_toolless_agent(self):
+        config = self.mod.isolated_config("shim")
+        agent = config["agents"][self.mod.ISOLATED_AGENT]
+        self.assertEqual(agent["mode"], "primary")
+        self.assertEqual(
+            agent["permissions"],
+            [{"action": "*", "resource": "*", "effect": "deny"}],
+        )
+        policies = [(p["action"], p["resource"]) for p in config["policies"]]
+        self.assertNotIn(("skill.use", "quality-gates"), policies)
+
+    def test_unknown_role_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.mod.isolated_config("elsewhere")
+
+    def test_env_removes_ambient_config_and_sets_inline_config(self):
+        base = {
+            "PATH": "/bin",
+            "HOME": "/home/me",
+            "OPENCODE_CONFIG": "ambient.json",
+            "OPENCODE_CONFIG_CONTENT": "{}",
+            "OPENCODE_CONFIG_DIR": "ambient-dir",
+            "OPENCODE_CLI_CONFIG_CONTENT": "{}",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp) / "isolated-config"
+            env = self.mod.isolated_env("fixtures", config_dir, base_env=base)
+            self.assertTrue(config_dir.is_dir())
+        for name in self.mod.AMBIENT_OPENCODE_CONFIG_VARS:
+            if name in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"):
+                continue  # replaced with this run's own values, not ambient
+            self.assertNotIn(name, env)
+        self.assertEqual(env["PATH"], "/bin")
+        self.assertEqual(env["HOME"], "/home/me")
+        self.assertEqual(env["OPENCODE_CONFIG_DIR"], str(config_dir))
+        self.assertNotEqual(env["OPENCODE_CONFIG_DIR"], "ambient-dir")
+        self.assertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+        self.assertEqual(env["OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"], "1")
+        self.assertEqual(
+            json.loads(env["OPENCODE_CONFIG_CONTENT"]),
+            self.mod.isolated_config("fixtures"),
+        )
+
+
+class IsolatedCliTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_cli_runner_forwards_env_only_when_given(self):
+        proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(self.mod, "opencode_command",
+                               return_value=["OC"]), \
+             mock.patch.object(self.mod.subprocess, "run",
+                               return_value=proc) as run:
+            self.mod.run_opencode_cli(
+                "run", cwd=Path("/w"), timeout=5, env={"A": "B"},
+            )
+        run.assert_called_once_with(
+            ["OC"], cwd=str(Path("/w")), capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            stdin=self.mod.subprocess.DEVNULL, timeout=5, env={"A": "B"},
+        )
+
+    def test_session_forwards_env_to_the_cli_runner(self):
+        proc = mock.Mock(
+            returncode=0, stderr="",
+            stdout='{"type":"text","part":{"text":"ok"}}\n',
+        )
+        with mock.patch.object(self.mod, "run_opencode_cli",
+                               return_value=proc) as run:
+            self.mod.run_opencode_session(
+                "m", Path("/w"), "prompt", 10, env={"A": "B"},
+            )
+        run.assert_called_once_with(
+            "run", "-m", "m", "--auto", "--archived", "--standalone",
+            "--format", "json",
+            "prompt", cwd=Path("/w"), timeout=10, env={"A": "B"},
+        )
+
+    def test_isolated_shim_runs_the_toolless_agent_with_env(self):
+        proc = mock.Mock(
+            returncode=0, stderr="",
+            stdout='{"type":"text","part":{"text":"PONG"}}\n',
+        )
+        Bound = type("BoundShimHandler", (self.mod.ShimHandler,), {
+            "model": "m",
+            "session_cwd": ".",
+            "timeout": 5,
+            "env": {"A": "B"},
+            "agent": self.mod.ISOLATED_AGENT,
+        })
+        handler = Bound.__new__(Bound)
+        with mock.patch.object(self.mod, "run_opencode_cli",
+                               return_value=proc) as run:
+            text, tokens = handler._run_model("hi")
+        run.assert_called_once_with(
+            "run", "-m", "m", "--archived", "--standalone",
+            "--agent", "eval-text-only",
+            "--format", "json", "hi", cwd=".", timeout=5, env={"A": "B"},
+        )
+        self.assertEqual(text, "PONG")
+        self.assertIsNone(tokens)
+
+
+class OpencodeVersionTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def test_reads_the_version_through_the_launcher(self):
+        proc = mock.Mock(returncode=0, stdout="opencode v2.6.7\n", stderr="")
+        with mock.patch.object(self.mod, "run_opencode_cli",
+                               return_value=proc) as run:
+            version = self.mod.opencode_version()
+        self.assertEqual(version, "2.6.7")
+        run.assert_called_once_with("--version", cwd=self.mod.REPO_ROOT, timeout=30)
+
+    def test_unavailable_version_is_unknown(self):
+        with mock.patch.object(
+                self.mod, "run_opencode_cli",
+                return_value=mock.Mock(returncode=1, stdout="", stderr="boom")):
+            self.assertEqual(self.mod.opencode_version(), "unknown")
+        with mock.patch.object(
+                self.mod, "run_opencode_cli",
+                side_effect=OSError("missing")):
+            self.assertEqual(self.mod.opencode_version(), "unknown")
 
 
 if __name__ == "__main__":

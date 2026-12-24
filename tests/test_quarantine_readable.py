@@ -28,7 +28,7 @@ from test_llm_assessment_execute import (  # noqa: E402
 READER = SCRIPT_DIR / "quarantine_read.py"
 
 
-def _candidate(deterministic, statements=("Clean remark about layout.",)):
+def _candidate(statements=("Clean remark about layout.",)):
     observations = []
     for i, statement in enumerate(statements):
         observations.append({
@@ -41,14 +41,13 @@ def _candidate(deterministic, statements=("Clean remark about layout.",)):
         "observations": observations,
         "uncertainties": [],
         "recommendations": [],
-        "deterministic_review": deterministic,
     }
 
 
 class OffendingItemsTests(unittest.TestCase):
     def test_matching_observation_id_wins_over_siblings(self):
         deterministic = {"gate_states": {"1": "applies"}}
-        candidate = _candidate(deterministic, ("First remark.", "Second remark."))
+        candidate = _candidate(("First remark.", "Second remark."))
         items = build_offending_items(candidate, "observation_statement", "obs-2")
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["kind"], "observation")
@@ -56,11 +55,11 @@ class OffendingItemsTests(unittest.TestCase):
         self.assertIn("Second remark", items[0]["text_preview"])
 
     def test_unknown_id_yields_nothing(self):
-        candidate = _candidate({"gate_states": {}})
+        candidate = _candidate()
         self.assertEqual(build_offending_items(candidate, "observation_statement", "obs-9"), [])
 
     def test_uncertainty_rule_lists_uncertainties(self):
-        candidate = _candidate({"gate_states": {}})
+        candidate = _candidate()
         candidate["observations"] = []
         candidate["uncertainties"] = ["First open question.", "Second open question."]
         items = build_offending_items(candidate, "uncertainty_text", "")
@@ -74,11 +73,11 @@ class OffendingItemsTests(unittest.TestCase):
 
 
 class EnrichedEnvelopeTests(unittest.TestCase):
-    def test_summary_keys_precede_raw_text_and_raw_is_identical(self):
+    def test_summary_keys_precede_raw_text_and_absent_echo_is_clean(self):
         import tempfile
 
         deterministic = {"gate_states": {"1": "applies"}}
-        raw = json.dumps(_candidate(deterministic))
+        raw = json.dumps(_candidate())
         with tempfile.TemporaryDirectory() as workdir:
             path = _quarantine_write(
                 raw, "observation_statement", "obs-1", Path(workdir),
@@ -90,20 +89,37 @@ class EnrichedEnvelopeTests(unittest.TestCase):
             self.assertIn(key, keys)
             self.assertLess(keys.index(key), keys.index("raw_text"))
         self.assertEqual(envelope["raw_text"], raw)
-        self.assertTrue(envelope["echo"]["identical"])
-        self.assertGreater(envelope["echo"]["bytes"], 0)
+        self.assertEqual(envelope["echo"], {"bytes": 0, "identical": None})
         self.assertEqual(len(envelope["offending"]), 1)
         self.assertEqual(envelope["offending"][0]["id"], "obs-1")
+
+    def test_present_echo_is_a_violation_and_reports_identity(self):
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        candidate = _candidate()
+        candidate["deterministic_review"] = deterministic
+        raw = json.dumps(candidate)
+        with tempfile.TemporaryDirectory() as workdir:
+            path = _quarantine_write(
+                raw, "deterministic_review", "obs-1", Path(workdir),
+                candidate=candidate, deterministic_review=deterministic,
+            )
+            envelope = json.loads(Path(path).read_text(encoding="utf-8"))
+        self.assertGreater(envelope["echo"]["bytes"], 0)
+        self.assertTrue(envelope["echo"]["identical"])
+        self.assertEqual(envelope["violation"]["rule"], "deterministic_review")
 
     def test_mismatched_echo_reports_not_identical(self):
         import tempfile
 
         deterministic = {"gate_states": {"1": "applies"}}
-        candidate = _candidate({"gate_states": {"1": "gap"}})
+        candidate = _candidate()
+        candidate["deterministic_review"] = {"gate_states": {"1": "gap"}}
         raw = json.dumps(candidate)
         with tempfile.TemporaryDirectory() as workdir:
             path = _quarantine_write(
-                raw, "observation_statement", "obs-1", Path(workdir),
+                raw, "deterministic_review", "obs-1", Path(workdir),
                 candidate=candidate, deterministic_review=deterministic,
             )
             envelope = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -127,7 +143,7 @@ class FailingRunEnvelopeTests(unittest.TestCase):
         import tempfile
 
         deterministic = {"gate_states": {"1": "applies"}}
-        bad = _candidate(deterministic, ("First remark.", "run the checks now"))
+        bad = _candidate(("First remark.", "run the checks now"))
         bad["observations"][1]["source_references"] = [
             {"material_id": "project.toml", "path": "project.toml"}
         ]
@@ -146,7 +162,7 @@ class FailingRunEnvelopeTests(unittest.TestCase):
             self.assertEqual(len(files), 1)
             envelope = json.loads(files[0].read_text(encoding="utf-8"))
         self.assertEqual(envelope["raw_text"], sent)
-        self.assertTrue(envelope["echo"]["identical"])
+        self.assertEqual(envelope["echo"], {"bytes": 0, "identical": None})
         self.assertEqual(
             [item["id"] for item in envelope["offending"] if item["kind"] == "observation"],
             ["obs-2"],
@@ -166,7 +182,8 @@ class ReaderScriptTests(unittest.TestCase):
     def test_reader_flags_failing_observation_without_echo_bulk(self):
         deterministic = {"gate_states": {"1": "applies"}}
         echo_bulk = "ECHO-BULK-SENTINEL " * 500
-        candidate = _candidate({**deterministic, "bulk": echo_bulk})
+        candidate = _candidate()
+        candidate["deterministic_review"] = {**deterministic, "bulk": echo_bulk}
         with tempfile.TemporaryDirectory() as tmpdir:
             target = self._write_envelope(
                 tmpdir, "new.json",
@@ -180,12 +197,11 @@ class ReaderScriptTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertIn("FLAGGED", proc.stdout)
         self.assertIn("obs-1", proc.stdout)
+        self.assertIn("VIOLATION", proc.stdout)
         self.assertNotIn("ECHO-BULK-SENTINEL", proc.stdout)
 
     def test_reader_handles_legacy_envelope_without_new_keys(self):
-        deterministic = {"gate_states": {"1": "applies"}}
-        candidate = _candidate(deterministic)
-        candidate.pop("deterministic_review")
+        candidate = _candidate()
         with tempfile.TemporaryDirectory() as tmpdir:
             target = self._write_envelope(
                 tmpdir, "legacy.json",
@@ -198,7 +214,7 @@ class ReaderScriptTests(unittest.TestCase):
             )
         self.assertEqual(proc.returncode, 0)
         self.assertIn("uncertainty_text", proc.stdout)
-        self.assertIn("MISSING", proc.stdout)
+        self.assertIn("absent", proc.stdout)
 
     def test_reader_reports_unparsable_instead_of_crashing(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -41,7 +41,6 @@ def _completed_candidate(deterministic):
             "text": "Can the project owner validate observation unknown-framework?",
             "related_observation_ids": ["unknown-framework"],
         }],
-        "deterministic_review": deterministic,
     }
 
 
@@ -256,7 +255,7 @@ class ExecuteAssessmentTests(unittest.TestCase):
         import tempfile
 
         deterministic = {"gate_states": {"1": "applies"}}
-        bad = {"status": "completed", "observations": "not-a-list", "deterministic_review": deterministic}
+        bad = {"status": "completed", "observations": "not-a-list"}
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
                 FakeGateway(_success_behaviors(bad)) as gateway:
             config = _base_config(gateway.url)
@@ -269,6 +268,55 @@ class ExecuteAssessmentTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(metadata["violation_rule"], "observations_shape")
         self.assertEqual(metadata["violation_observation_id"], "")
+
+    def test_model_supplied_deterministic_review_is_rejected_and_quarantined(self):
+        # The model must not echo the deterministic review; sending it is a
+        # contract violation even when the content matches.
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        echoed = dict(
+            _completed_candidate(deterministic),
+            deterministic_review=deterministic,
+        )
+        behaviors = _success_behaviors(echoed) + _success_behaviors(echoed)
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
+                FakeGateway(behaviors) as gateway:
+            config = _base_config(gateway.url)
+            package, material_ids = _package(tmpdir, deterministic)
+            result, metadata = execute_assessment(
+                package, deterministic, material_ids, config,
+                auth_headers={}, _counter=FAST_COUNTER,
+                _working_dir=Path(workdir),
+            )
+            quarantine = sorted((Path(workdir) / "quarantine").glob("qg-quarantine-*.json"))
+            envelopes = [json.loads(path.read_text(encoding="utf-8")) for path in quarantine]
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["deterministic_review"], deterministic)
+        self.assertEqual(metadata["violation_rule"], "deterministic_review")
+        self.assertEqual(len(envelopes), 2)
+        self.assertGreater(envelopes[0]["echo"]["bytes"], 0)
+        self.assertTrue(envelopes[0]["echo"]["identical"])
+        self.assertEqual(envelopes[0]["violation"]["rule"], "deterministic_review")
+
+    def test_success_result_carries_trusted_review_not_a_model_copy(self):
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        candidate = _completed_candidate(deterministic)
+        with tempfile.TemporaryDirectory() as tmpdir, FakeGateway(
+            _success_behaviors(candidate)
+        ) as gateway:
+            config = _base_config(gateway.url)
+            package, material_ids = _package(tmpdir, deterministic)
+            result, _ = execute_assessment(
+                package, deterministic, material_ids, config,
+                auth_headers={}, _counter=FAST_COUNTER,
+            )
+            sent = json.loads(gateway.requests[0]["body"].decode())
+        self.assertNotIn("deterministic_review", candidate)
+        self.assertEqual(result["deterministic_review"], deterministic)
+        self.assertIn("Do not return", sent["messages"][0]["content"])
 
     def test_contract_invalid_model_output_is_failed(self):
         import tempfile
@@ -316,6 +364,72 @@ class ExecuteAssessmentTests(unittest.TestCase):
             )
         self.assertEqual(result["status"], "timed_out")
 
+    def test_expired_deadline_sends_no_request(self):
+        from unittest import mock
+
+        import llm_assessment_execute as execute_module
+        from llm_assessment_execute import _AssessmentRun
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        clock = {"now": 100.0}
+        calls = []
+
+        def opener(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("no request may be sent after the deadline")
+
+        with mock.patch.object(
+            execute_module.time, "monotonic", side_effect=lambda: clock["now"]
+        ):
+            run = _AssessmentRun(
+                {"assessment_contract": "c",
+                 "deterministic_review": deterministic, "materials": []},
+                deterministic, set(),
+                {"timeout_seconds": 5, "max_retries": 1,
+                 "endpoint": "http://127.0.0.1:9/x", "api_style": "openai",
+                 "model": "m"},
+                auth_headers={}, _counter=FAST_COUNTER,
+            )
+            clock["now"] = run.deadline + 0.5
+            run.opener = opener
+            result, _ = run._run_attempt_loop()
+        self.assertEqual(calls, [])
+        self.assertEqual(result["status"], "timed_out")
+        self.assertEqual(result["deterministic_review"], deterministic)
+
+    def test_true_remaining_time_is_passed_as_timeout(self):
+        from unittest import mock
+
+        import llm_assessment_execute as execute_module
+        from llm_assessment_execute import _AssessmentRun
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        clock = {"now": 100.0}
+        seen = []
+
+        def opener(endpoint, payload, headers, timeout):
+            seen.append(timeout)
+            raise RuntimeError("transport down")
+
+        with mock.patch.object(
+            execute_module.time, "monotonic", side_effect=lambda: clock["now"]
+        ):
+            run = _AssessmentRun(
+                {"assessment_contract": "c",
+                 "deterministic_review": deterministic, "materials": []},
+                deterministic, set(),
+                {"timeout_seconds": 10, "max_retries": 1,
+                 "endpoint": "http://127.0.0.1:9/x", "api_style": "openai",
+                 "model": "m"},
+                auth_headers={}, _counter=FAST_COUNTER,
+            )
+            clock["now"] = 102.5
+            run.opener = opener
+            result, _ = run._run_attempt_loop()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(len(seen), 1)
+        self.assertAlmostEqual(seen[0], 7.5)
+
     def test_transient_429_retries_once_then_succeeds(self):
         import tempfile
 
@@ -332,6 +446,81 @@ class ExecuteAssessmentTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(metadata["attempt_count"], 2)
         self.assertEqual(len(gateway.requests), 2)
+
+    def test_max_retries_zero_is_allowed_and_disables_retry(self):
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        candidate = _completed_candidate(deterministic)
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                FakeGateway([(429, {"error": "slow down"}, {}, 0)]
+                            + _success_behaviors(candidate)) as gateway:
+            config = _base_config(gateway.url, QUALITY_GATES_LLM_MAX_RETRIES="0")
+            self.assertEqual(config["max_retries"], 0)
+            package, material_ids = _package(tmpdir, deterministic)
+            result, metadata = execute_assessment(
+                package, deterministic, material_ids, config,
+                auth_headers={}, _counter=FAST_COUNTER,
+            )
+        self.assertEqual(len(gateway.requests), 1)
+        self.assertEqual(metadata["attempt_count"], 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("429", result["failure_reason"])
+
+    def test_retry_setting_rejects_negative_and_other_settings_stay_positive(self):
+        with self.assertRaises(ExecutionConfigError):
+            load_config(env={"QUALITY_GATES_LLM_MAX_RETRIES": "-1"})
+        with self.assertRaises(ExecutionConfigError):
+            load_config(env={"QUALITY_GATES_LLM_TIMEOUT_SECONDS": "0"})
+        self.assertEqual(
+            load_config(env={"QUALITY_GATES_LLM_MAX_RETRIES": "0"})["max_retries"],
+            0,
+        )
+
+    def test_quota_and_forbidden_failures_are_not_retried(self):
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        candidate = _completed_candidate(deterministic)
+        for status in (402, 403):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmpdir, \
+                    FakeGateway([(status, {"error": "denied"}, {}, 0)]
+                                + _success_behaviors(candidate)) as gateway:
+                config = _base_config(gateway.url)
+                package, material_ids = _package(tmpdir, deterministic)
+                result, metadata = execute_assessment(
+                    package, deterministic, material_ids, config,
+                    auth_headers={}, _counter=FAST_COUNTER,
+                )
+                self.assertEqual(len(gateway.requests), 1)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(metadata["attempt_count"], 1)
+                self.assertIn(str(status), result["failure_reason"])
+                self.assertEqual(result["deterministic_review"], deterministic)
+
+    def test_quota_exhaustion_body_on_transient_status_is_not_retried(self):
+        import tempfile
+
+        deterministic = {"gate_states": {"1": "applies"}}
+        candidate = _completed_candidate(deterministic)
+        body = {"error": {
+            "code": "insufficient_quota",
+            "message": "You exceeded your current quota, please check your plan "
+                       "and billing details.",
+        }}
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                FakeGateway([(429, body, {}, 0)]
+                            + _success_behaviors(candidate)) as gateway:
+            config = _base_config(gateway.url)
+            package, material_ids = _package(tmpdir, deterministic)
+            result, metadata = execute_assessment(
+                package, deterministic, material_ids, config,
+                auth_headers={}, _counter=FAST_COUNTER,
+            )
+        self.assertEqual(len(gateway.requests), 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("quota or billing", result["failure_reason"])
+        self.assertEqual(metadata["attempt_count"], 1)
 
     def test_authentication_failure_is_not_retried(self):
         import tempfile
@@ -473,7 +662,6 @@ class ExecuteAssessmentTests(unittest.TestCase):
                 "text": "Can the project owner validate observation instruction-text?",
                 "related_observation_ids": ["instruction-text"],
             }],
-            "deterministic_review": deterministic,
         }
         with tempfile.TemporaryDirectory() as tmpdir, FakeGateway(_success_behaviors(candidate)) as gateway:
             root = Path(tmpdir)
@@ -1016,7 +1204,7 @@ class ViolationMetadataTests(unittest.TestCase):
         import tempfile
 
         deterministic = {"gate_states": {"1": "applies"}}
-        bad = {"status": "completed", "observations": "not-a-list", "deterministic_review": deterministic}
+        bad = {"status": "completed", "observations": "not-a-list"}
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
                 FakeGateway(_success_behaviors(bad)) as gateway:
             config = _base_config(gateway.url)
@@ -1259,7 +1447,7 @@ class RepairRetryTests(unittest.TestCase):
 
         deterministic = {"gate_states": {"1": "applies"}}
         clean = _completed_candidate(deterministic)
-        bad = {"status": "completed", "observations": "not-a-list", "deterministic_review": deterministic}
+        bad = {"status": "completed", "observations": "not-a-list"}
         behaviors = _success_behaviors(bad) + _success_behaviors(clean)
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as workdir, \
                 FakeGateway(behaviors) as gateway:
