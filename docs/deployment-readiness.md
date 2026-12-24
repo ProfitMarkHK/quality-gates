@@ -136,16 +136,21 @@ checklist before tagging a release or sharing the packaged `.skill` file.
   the ADR-0001-permitted `cppcheck` fallback into the Makefile lint target
   instead of `clang-tidy`; the without arm passed 7/7. No cross-language
   example leakage. Measured totals from `INDEX.md` (isolated): input 608,561,
-  output 84,711, reasoning 176,808, cache read 7,305,728. A single eval-3
-  with-arm re-run timed out at 600 s (infrastructure failure, no score), so
-  the miss remains a one-off observation. On Linux (`ubuntu-latest`)
-  `26bbcaf` passes all 225 unit tests (0 failures, 2 skipped); the 16
-  failures and 1 error seen on Windows are pre-existing, platform-dependent,
-  and reproduce on `1ec0a3a`. Item 3 remains short of 100% on this run
-  with no successful re-run to confirm variance.
+  output 84,711, reasoning 176,808, cache read 7,305,728. A first eval-3
+  with-arm re-run timed out at 600 s (infrastructure failure, no score); a
+  second re-run with `--timeout 1800` completed and scored **6/7** with the
+  same expectation-3 miss (Clean preferred, clang-tidy acknowledged as absent,
+  ADR-0001-permitted `cppcheck` wired into the Makefile lint target). The
+  mismatch is therefore reproducible, not model variance; the expectation's
+  literal clang-tidy wording conflicts with ADR 0001's fallback policy and
+  should be revisited separately. On Linux (`ubuntu-latest`) `26bbcaf`
+  passes all 225 unit tests (0 failures, 2 skipped); the 16 failures and 1
+  error seen on Windows are pre-existing, platform-dependent, and reproduce
+  on `1ec0a3a`. Item 3 remains short of 100% on this run due to that
+  expectation-wording mismatch.
   The commit hashes in iterations 8 and 9 predate the rebase onto `main`:
   `1ec0a3a` was superseded by #14, and `26bbcaf` was the evaluated tip. The
-  only packaged-skill difference since that tip is the Gate 3c paragraph in
+  only skill content added since that tip is the Gate 3c paragraph in
   `references/gate-catalog.md` from #15; the evals were not re-run on the
   combined content.
 
