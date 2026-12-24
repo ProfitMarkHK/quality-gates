@@ -51,7 +51,10 @@ with the deterministic review remaining authoritative:
   (Gate 12 needs `.claude/skills`) or `data` (a common source package name).
 
 On Windows the unit suite keeps its pre-existing environment-dependent
-failures; the 225 tests in this branch add no new failures against `1ec0a3a`.
+failures. After rebasing onto the merged launcher fix (#14) and the Gate 3c
+catalog change (#15) the suite has 227 tests, with the same failing tests on
+Windows as before the rebase and none on Linux. The recorded fixture evals ran
+before the rebase, so they did not include the #15 catalog paragraph.
 
 ### Launch the OpenCode CLI from the eval runner on Windows
 

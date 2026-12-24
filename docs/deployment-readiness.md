@@ -143,6 +143,11 @@ checklist before tagging a release or sharing the packaged `.skill` file.
   failures and 1 error seen on Windows are pre-existing, platform-dependent,
   and reproduce on `1ec0a3a`. Item 3 remains short of 100% on this run
   with no successful re-run to confirm variance.
+  The commit hashes in iterations 8 and 9 predate the rebase onto `main`:
+  `1ec0a3a` was superseded by #14, and `26bbcaf` was the evaluated tip. The
+  only packaged-skill difference since that tip is the Gate 3c paragraph in
+  `references/gate-catalog.md` from #15; the evals were not re-run on the
+  combined content.
 
 ## Deferred items
 
