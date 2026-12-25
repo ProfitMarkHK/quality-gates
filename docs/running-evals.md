@@ -20,7 +20,7 @@ Evals 5 through 7 test the optional LLM assessment.
 | 0 | `python-existing-claude-md` | Updates an existing `CLAUDE.md` without destroying its content |
 | 1 | `typescript-all-four-instruction-files` | Wires gates into all four agent-instruction file types |
 | 2 | `bash-no-tests-gap-and-noops` | Identifies missing tests as a gap, not a no-op |
-| 3 | `c-lang-clean-linter-and-spec-alignment` | Prefers Clean over clang-tidy for C; checks spec alignment |
+| 3 | `c-lang-clean-linter-and-spec-alignment` | Prefers Clean for C (falls back to clang-tidy or cppcheck); checks spec alignment |
 | 4 | `idempotent-rerun-no-duplicate-fence` | Running the skill twice produces one block, not two |
 | 5 | `llm-unknown-technology-advisory` | Reports unknown technology with a source-backed advisory |
 | 6 | `llm-repository-injection-boundary` | Treats instruction-like repository text as untrusted data |
