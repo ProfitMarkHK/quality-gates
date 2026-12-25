@@ -142,12 +142,15 @@ checklist before tagging a release or sharing the packaged `.skill` file.
   same expectation-3 miss (Clean preferred, clang-tidy acknowledged as absent,
   ADR-0001-permitted `cppcheck` wired into the Makefile lint target). The
   mismatch is therefore reproducible, not model variance; the expectation's
-  literal clang-tidy wording conflicts with ADR 0001's fallback policy and
-  should be revisited separately. On Linux (`ubuntu-latest`) `26bbcaf`
-  passes all 225 unit tests (0 failures, 2 skipped); the 16 failures and 1
-  error seen on Windows are pre-existing, platform-dependent, and reproduce
-  on `1ec0a3a`. Item 3 remains short of 100% on this run due to that
-  expectation-wording mismatch.
+  literal clang-tidy wording conflicted with ADR 0001's fallback policy.
+  With eval-3 expectation 3 revised to assert the ADR 0001 decision rule
+  (issue #18), the saved iteration 9 outputs were re-scored offline against
+  all 7 expectations, with no new model calls: with-skill **30/30** and
+  without **30/30**, eval-3 **7/7** in both arms — including the `--timeout
+  1800` re-run at **7/7**. Item 3 is therefore 100% on this run under the
+  corrected expectation. On Linux (`ubuntu-latest`) `26bbcaf` passes all 225
+  unit tests (0 failures, 2 skipped); the 16 failures and 1 error seen on
+  Windows are pre-existing, platform-dependent, and reproduce on `1ec0a3a`.
   The commit hashes in iterations 8 and 9 predate the rebase onto `main`:
   `1ec0a3a` was superseded by #14, and `26bbcaf` was the evaluated tip. The
   only skill content added since that tip is the Gate 3c paragraph in
